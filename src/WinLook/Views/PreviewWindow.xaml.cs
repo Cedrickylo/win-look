@@ -1,0 +1,1501 @@
+using System.Diagnostics;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Microsoft.UI;
+using Microsoft.UI.Composition;
+using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Input;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Graphics;
+using Windows.Media.Core;
+using Windows.Media.Playback;
+using Windows.Storage;
+using Windows.System;
+using Windows.UI;
+using Windows.UI.ViewManagement;
+using WinLook.Interop;
+using WinLook.Models;
+using WinLook.Previewers;
+using WinLook.Services;
+using WinRT.Interop;
+
+namespace WinLook.Views;
+
+public sealed partial class PreviewWindow : Window
+{
+    private const int DefaultWindowWidth = 920;
+    private const int DefaultWindowHeight = 640;
+
+    private readonly UISettings _uiSettings = new();
+    private readonly nint _hwnd;
+    private readonly AppWindow _appWindow;
+    private readonly OverlappedPresenter _presenter;
+    private readonly Visual _rootVisual;
+    private readonly Compositor _compositor;
+    private readonly NativeMethods.WinEventDelegate _foregroundChangedDelegate;
+
+    private nint _foregroundWinEventHook;
+    private PdfPreviewSession? _pdfSession;
+    private ShellPreviewHandlerHost? _shellPreviewHost;
+    private MediaPlayer? _activeMediaPlayer;
+    private MediaPlayerElement? _activeMediaElement;
+    private CancellationTokenSource? _loadCts;
+    private CancellationTokenSource? _auxCts;
+
+    private string? _currentFilePath;
+    private FileDetailsInfo? _currentDetails;
+    private IReadOnlyList<PptSlideInfo>? _currentSlides;
+    private int _currentSlideIndex;
+    private bool _isVisible;
+    private bool _isPinned;
+    private bool _closeOnFocusLost;
+    private bool _autoPlayMedia;
+    private bool _suppressFocusLostClose;
+    private bool _isDarkTheme;
+    private bool _isClosing;
+    private bool _allowRealClose;
+
+    public nint Hwnd => _hwnd;
+    public nint ShellPreviewHostHwnd => _shellPreviewHost?.HostHwnd ?? 0;
+    public bool IsPreviewVisible => _isVisible;
+    public bool IsPinned => _isPinned;
+
+    public event EventHandler? PreviewClosed;
+    public event EventHandler<bool>? AlwaysOnTopChanged;
+
+    public PreviewWindow(
+        bool initialAlwaysOnTop = false,
+        bool initialCloseOnFocusLost = false,
+        bool initialAutoPlayMedia = true)
+    {
+        InitializeComponent();
+
+        _hwnd = WindowNative.GetWindowHandle(this);
+        var windowId = Win32Interop.GetWindowIdFromWindow(_hwnd);
+        _appWindow = AppWindow.GetFromWindowId(windowId);
+        _presenter = (OverlappedPresenter)_appWindow.Presenter;
+
+        _rootVisual = ElementCompositionPreview.GetElementVisual(RootGrid);
+        _compositor = _rootVisual.Compositor;
+        _foregroundChangedDelegate = OnSystemForegroundChanged;
+
+        ConfigureExplorerWindowChrome();
+        ApplyAppIcon();
+        ApplySystemVisualSettings();
+        SetAlwaysOnTop(initialAlwaysOnTop, raiseEvent: false);
+        _closeOnFocusLost = initialCloseOnFocusLost;
+        _autoPlayMedia = initialAutoPlayMedia;
+
+        _uiSettings.ColorValuesChanged += OnUiSettingsChanged;
+        _uiSettings.AdvancedEffectsEnabledChanged += OnUiSettingsChanged;
+
+        _appWindow.Closing += OnAppWindowClosing;
+        _appWindow.Changed += OnAppWindowChanged;
+        Activated += OnWindowActivated;
+
+        // Keep window hidden at startup until triggered by Spacebar.
+        _appWindow.Resize(new SizeInt32(DefaultWindowWidth, DefaultWindowHeight));
+        _appWindow.Hide();
+    }
+
+    public void SetCloseOnFocusLost(bool enabled)
+    {
+        _closeOnFocusLost = enabled;
+        UpdateForegroundWinEventHook();
+    }
+
+    public void SetAutoPlayMedia(bool enabled)
+    {
+        _autoPlayMedia = enabled;
+    }
+
+    private void UpdateForegroundWinEventHook()
+    {
+        bool shouldHook = _isVisible && _closeOnFocusLost && !_isClosing;
+        if (shouldHook && _foregroundWinEventHook == 0)
+        {
+            _foregroundWinEventHook = NativeMethods.SetWinEventHook(
+                NativeMethods.EVENT_SYSTEM_FOREGROUND,
+                NativeMethods.EVENT_SYSTEM_FOREGROUND,
+                0,
+                _foregroundChangedDelegate,
+                0,
+                0,
+                NativeMethods.WINEVENT_OUTOFCONTEXT);
+        }
+        else if (!shouldHook && _foregroundWinEventHook != 0)
+        {
+            NativeMethods.UnhookWinEvent(_foregroundWinEventHook);
+            _foregroundWinEventHook = 0;
+        }
+    }
+
+    private void OnSystemForegroundChanged(
+        nint hWinEventHook,
+        uint eventType,
+        nint hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime)
+    {
+        if (!_closeOnFocusLost || !_isVisible || _isClosing || _suppressFocusLostClose)
+        {
+            return;
+        }
+
+        if (IsWindowPartOfPreview(hwnd))
+        {
+            return;
+        }
+
+        ClosePreview();
+    }
+
+    private bool IsWindowPartOfPreview(nint hwnd)
+    {
+        if (hwnd == 0) return true;
+        if (hwnd == _hwnd || NativeMethods.IsChild(_hwnd, hwnd)) return true;
+
+        if (NativeMethods.GetWindow(hwnd, NativeMethods.GW_OWNER) == _hwnd)
+        {
+            return true;
+        }
+
+        if (_shellPreviewHost is { IsActive: true } && _shellPreviewHost.ContainsWindow(hwnd))
+        {
+            return true;
+        }
+
+        NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+        return pid == (uint)Environment.ProcessId;
+    }
+
+    private void ApplyAppIcon()
+    {
+        try
+        {
+            string iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "WinLook.ico");
+            if (File.Exists(iconPath))
+            {
+                _appWindow.SetIcon(iconPath);
+            }
+        }
+        catch
+        {
+            // Ignore if icon asset is unavailable.
+        }
+    }
+
+    public void SetAlwaysOnTop(bool enabled, bool raiseEvent = true)
+    {
+        _isPinned = enabled;
+        _presenter.IsAlwaysOnTop = enabled;
+        PinButton.IsChecked = enabled;
+        PinButtonIcon.Glyph = enabled ? "\uE840" : "\uE718";
+        ToolTipService.SetToolTip(PinButton, enabled ? "Always on top (On)" : "Keep preview always on top");
+
+        NativeMethods.SetWindowPos(
+            _hwnd,
+            enabled ? NativeMethods.HWND_TOPMOST : NativeMethods.HWND_NOTOPMOST,
+            0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+
+        _shellPreviewHost?.SetTopMost(enabled);
+
+        if (raiseEvent)
+        {
+            AlwaysOnTopChanged?.Invoke(this, enabled);
+        }
+    }
+
+    private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
+    {
+        if (_shellPreviewHost is { IsActive: true } && (args.DidPositionChange || args.DidSizeChange))
+        {
+            _shellPreviewHost.UpdateBounds(GetViewportScreenRect(), _isPinned);
+        }
+    }
+
+    private unsafe void ConfigureExplorerWindowChrome()
+    {
+        ExtendsContentIntoTitleBar = true;
+        _appWindow.TitleBar.ExtendsContentIntoTitleBar = true;
+
+        _presenter.IsMinimizable = false;
+        _presenter.IsMaximizable = false;
+        _presenter.IsResizable = true;
+        _presenter.SetBorderAndTitleBar(hasBorder: true, hasTitleBar: false);
+
+        // Native Windows 11 rounded corners + system 1px border stroke.
+        int cornerPref = NativeMethods.DWMWCP_ROUND;
+        NativeMethods.DwmSetWindowAttribute(_hwnd, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(int));
+
+        uint defaultBorder = NativeMethods.DWMWA_COLOR_DEFAULT;
+        NativeMethods.DwmSetWindowAttribute(_hwnd, NativeMethods.DWMWA_BORDER_COLOR, &defaultBorder, sizeof(uint));
+    }
+
+    private void OnUiSettingsChanged(UISettings sender, object args)
+    {
+        DispatcherQueue.TryEnqueue(ApplySystemVisualSettings);
+    }
+
+    private unsafe void ApplySystemVisualSettings()
+    {
+        // Automatic Light / Dark theme sync
+        Color bg = _uiSettings.GetColorValue(UIColorType.Background);
+        bool isDark = bg.R < 128;
+        _isDarkTheme = isDark;
+        RootGrid.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
+
+        int darkAttr = isDark ? 1 : 0;
+        NativeMethods.DwmSetWindowAttribute(_hwnd, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, &darkAttr, sizeof(int));
+
+        // Respect Windows "Transparency effects" setting
+        if (_uiSettings.AdvancedEffectsEnabled && MicaController.IsSupported())
+        {
+            if (SystemBackdrop is not MicaBackdrop)
+            {
+                SystemBackdrop = new MicaBackdrop { Kind = MicaKind.BaseAlt };
+            }
+            RootGrid.Background = new SolidColorBrush(Colors.Transparent);
+        }
+        else
+        {
+            SystemBackdrop = null;
+            // Exact Windows 11 SolidBackgroundFillColorBase surface fallback (#202020 dark / #F3F3F3 light).
+            RootGrid.Background = new SolidColorBrush(isDark
+                ? Color.FromArgb(255, 32, 32, 32)
+                : Color.FromArgb(255, 243, 243, 243));
+        }
+    }
+
+    public void OpenForFile(string filePath, nint anchorExplorerHwnd)
+    {
+        bool wasVisible = _isVisible;
+        _isClosing = false;
+
+        if (!wasVisible)
+        {
+            ApplySystemVisualSettings();
+            CenterOnTargetMonitor(anchorExplorerHwnd);
+            PrepareOpenAnimationState();
+            _isVisible = true;
+            _appWindow.Show();
+            SetAlwaysOnTop(_isPinned, raiseEvent: false);
+            NativeMethods.SetForegroundWindow(_hwnd);
+            PlayOpenAnimation();
+            UpdateForegroundWinEventHook();
+        }
+
+        _ = LoadFileInPlaceAsync(filePath);
+    }
+
+    public void HotSwapFile(string filePath)
+    {
+        if (!_isVisible || _isClosing) return;
+        _ = LoadFileInPlaceAsync(filePath);
+    }
+
+    public void ClosePreview()
+    {
+        if (!_isVisible || _isClosing) return;
+        _isClosing = true;
+        UpdateForegroundWinEventHook();
+
+        CancelAllPendingLoads();
+        _shellPreviewHost?.Unload();
+        DisposeActiveMediaPlayer();
+
+        if (!_uiSettings.AnimationsEnabled)
+        {
+            FinishHideAndCleanup();
+            return;
+        }
+
+        PlayCloseAnimation(FinishHideAndCleanup);
+    }
+
+    public void ForceDestroy()
+    {
+        _allowRealClose = true;
+        _isClosing = true;
+        UpdateForegroundWinEventHook();
+        CancelAllPendingLoads();
+        ReleaseAllPreviewResources();
+        _uiSettings.ColorValuesChanged -= OnUiSettingsChanged;
+        _uiSettings.AdvancedEffectsEnabledChanged -= OnUiSettingsChanged;
+        _appWindow.Changed -= OnAppWindowChanged;
+        Close();
+    }
+
+    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (_allowRealClose) return;
+        args.Cancel = true;
+        ClosePreview();
+    }
+
+    private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
+    {
+        if (args.WindowActivationState != WindowActivationState.Deactivated)
+        {
+            return;
+        }
+
+        if (!_closeOnFocusLost || !_isVisible || _isClosing || _suppressFocusLostClose)
+        {
+            return;
+        }
+
+        _ = CheckFocusLostAndCloseAsync();
+    }
+
+    private async Task CheckFocusLostAndCloseAsync()
+    {
+        // Brief settle delay so focus hops into a hosted Shell IPreviewHandler (Word/Excel/PPT)
+        // or modal dialogs (Open With / Share) do not spuriously close the preview.
+        await Task.Delay(75);
+
+        if (!_closeOnFocusLost || !_isVisible || _isClosing || _suppressFocusLostClose)
+        {
+            return;
+        }
+
+        nint fg = NativeMethods.GetForegroundWindow();
+        if (IsWindowPartOfPreview(fg))
+        {
+            return;
+        }
+
+        ClosePreview();
+    }
+
+    private void CenterOnTargetMonitor(nint anchorHwnd)
+    {
+        nint hMonitor = anchorHwnd != 0
+            ? NativeMethods.MonitorFromWindow(anchorHwnd, NativeMethods.MONITOR_DEFAULTTONEAREST)
+            : NativeMethods.MonitorFromWindow(_hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
+
+        var mi = new NativeMethods.MONITORINFO { cbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+        if (!NativeMethods.GetMonitorInfoW(hMonitor, ref mi))
+        {
+            return;
+        }
+
+        var work = mi.rcWork;
+        int targetW = Math.Clamp((int)(work.Width * 0.62), 680, 1280);
+        int targetH = Math.Clamp((int)(work.Height * 0.72), 480, 860);
+
+        int x = work.Left + (work.Width - targetW) / 2;
+        int y = work.Top + (work.Height - targetH) / 2;
+
+        _appWindow.MoveAndResize(new RectInt32(x, y, targetW, targetH));
+    }
+
+    // ---- Native GPU-Composited Open/Close Animations (120-160ms, honors AnimationsEnabled) ----
+
+    private void PrepareOpenAnimationState()
+    {
+        if (!_uiSettings.AnimationsEnabled)
+        {
+            _rootVisual.Opacity = 1f;
+            _rootVisual.Scale = Vector3.One;
+            return;
+        }
+
+        UpdateVisualCenterPoint();
+        _rootVisual.Opacity = 0f;
+        _rootVisual.Scale = new Vector3(0.96f, 0.96f, 1f);
+    }
+
+    private void PlayOpenAnimation()
+    {
+        if (!_uiSettings.AnimationsEnabled)
+        {
+            _rootVisual.Opacity = 1f;
+            _rootVisual.Scale = Vector3.One;
+            return;
+        }
+
+        UpdateVisualCenterPoint();
+
+        var ease = _compositor.CreateCubicBezierEasingFunction(new Vector2(0.1f, 0.9f), new Vector2(0.2f, 1.0f));
+        var duration = TimeSpan.FromMilliseconds(145);
+
+        var opacityAnim = _compositor.CreateScalarKeyFrameAnimation();
+        opacityAnim.InsertKeyFrame(0f, 0f);
+        opacityAnim.InsertKeyFrame(1f, 1f, ease);
+        opacityAnim.Duration = duration;
+
+        var scaleAnim = _compositor.CreateVector3KeyFrameAnimation();
+        scaleAnim.InsertKeyFrame(0f, new Vector3(0.96f, 0.96f, 1f));
+        scaleAnim.InsertKeyFrame(1f, Vector3.One, ease);
+        scaleAnim.Duration = duration;
+
+        _rootVisual.StartAnimation(nameof(Visual.Opacity), opacityAnim);
+        _rootVisual.StartAnimation(nameof(Visual.Scale), scaleAnim);
+    }
+
+    private void PlayCloseAnimation(Action onCompleted)
+    {
+        UpdateVisualCenterPoint();
+
+        var ease = _compositor.CreateCubicBezierEasingFunction(new Vector2(0.4f, 0.0f), new Vector2(1.0f, 1.0f));
+        var duration = TimeSpan.FromMilliseconds(120);
+
+        var batch = _compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+        batch.Completed += (_, _) => DispatcherQueue.TryEnqueue(() => onCompleted());
+
+        var opacityAnim = _compositor.CreateScalarKeyFrameAnimation();
+        opacityAnim.InsertKeyFrame(1f, 0f, ease);
+        opacityAnim.Duration = duration;
+
+        var scaleAnim = _compositor.CreateVector3KeyFrameAnimation();
+        scaleAnim.InsertKeyFrame(1f, new Vector3(0.96f, 0.96f, 1f), ease);
+        scaleAnim.Duration = duration;
+
+        _rootVisual.StartAnimation(nameof(Visual.Opacity), opacityAnim);
+        _rootVisual.StartAnimation(nameof(Visual.Scale), scaleAnim);
+        batch.End();
+    }
+
+    private void UpdateVisualCenterPoint()
+    {
+        float w = (float)(RootGrid.ActualWidth > 0 ? RootGrid.ActualWidth : _appWindow.Size.Width);
+        float h = (float)(RootGrid.ActualHeight > 0 ? RootGrid.ActualHeight : _appWindow.Size.Height);
+        _rootVisual.CenterPoint = new Vector3(w * 0.5f, h * 0.5f, 0f);
+    }
+
+    private void FinishHideAndCleanup()
+    {
+        _isVisible = false;
+        _isClosing = false;
+        _appWindow.Hide();
+        _rootVisual.Opacity = 1f;
+        _rootVisual.Scale = Vector3.One;
+
+        ReleaseAllPreviewResources();
+        PreviewClosed?.Invoke(this, EventArgs.Empty);
+    }
+
+    // ---- File Loading & Hot-Swapping ----
+
+    private async Task LoadFileInPlaceAsync(string filePath)
+    {
+        CancelAllPendingLoads();
+        var cts = new CancellationTokenSource();
+        _loadCts = cts;
+        var ct = cts.Token;
+
+        ReleaseAllPreviewResources();
+
+        _currentFilePath = filePath;
+        TitleFileName.Text = Path.GetFileName(filePath);
+        if (string.IsNullOrEmpty(TitleFileName.Text))
+        {
+            TitleFileName.Text = filePath;
+        }
+        DetailsLeftText.Text = "Loading...";
+        DetailsRightText.Text = string.Empty;
+
+        // Delay showing ProgressRing by 120ms so fast scrubbing never flickers a spinner.
+        var spinnerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _ = ShowSpinnerDelayedAsync(spinnerCts.Token);
+
+        try
+        {
+            var kind = FileDetailsService.ClassifyPath(filePath);
+            var details = await Task.Run(() => FileDetailsService.GetFileDetails(filePath), ct);
+            ct.ThrowIfCancellationRequested();
+
+            _currentDetails = details;
+            TitleFileName.Text = details.FileName;
+            OpenWithButton.IsEnabled = !details.IsDirectory;
+            ShareButton.IsEnabled = !details.IsDirectory;
+            UpdateDetailsStrip(details, extraMetric: null);
+
+            // Load crisp 16px titlebar shell icon off UI thread
+            var smallIcon = await Task.Run(() => FileDetailsService.ExtractShellIconBgra(filePath, details.IsDirectory, largeIcon: false), ct);
+            if (!ct.IsCancellationRequested && smallIcon is { } ic)
+            {
+                TitleFileIcon.Source = FileDetailsService.CreateWriteableBitmapFromBgra(ic.Pixels, ic.Width, ic.Height);
+            }
+
+            switch (kind)
+            {
+                case PreviewKind.Svg:
+                    await LoadSvgAsync(filePath, details, ct);
+                    break;
+                case PreviewKind.Image:
+                    await LoadImageAsync(filePath, details, ct);
+                    break;
+                case PreviewKind.Video:
+                    await LoadVideoAsync(filePath, details, ct);
+                    break;
+                case PreviewKind.Audio:
+                    await LoadAudioAsync(filePath, details, ct);
+                    break;
+                case PreviewKind.Pdf:
+                    await LoadPdfAsync(filePath, details, ct);
+                    break;
+                case PreviewKind.Text:
+                    await LoadTextAsync(filePath, details, ct);
+                    break;
+                case PreviewKind.Office:
+                    await LoadOfficeAsync(filePath, details, ct);
+                    break;
+                case PreviewKind.Archive:
+                    await LoadArchiveAsync(filePath, details, ct);
+                    break;
+                case PreviewKind.Font:
+                    await LoadFontAsync(filePath, details, ct);
+                    break;
+                case PreviewKind.Folder:
+                case PreviewKind.Summary:
+                default:
+                    await LoadSummaryAsync(filePath, details, ct);
+                    break;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected during rapid arrow-key scrubbing or immediate close.
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested && _currentDetails is not null)
+            {
+                await LoadSummaryAsync(filePath, _currentDetails, CancellationToken.None, errorNote: ex.Message);
+            }
+        }
+        finally
+        {
+            spinnerCts.Cancel();
+            spinnerCts.Dispose();
+            if (!ct.IsCancellationRequested)
+            {
+                LoadingRing.IsActive = false;
+                LoadingRing.Visibility = Visibility.Collapsed;
+            }
+        }
+    }
+
+    private async Task ShowSpinnerDelayedAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(120, ct);
+            if (!ct.IsCancellationRequested)
+            {
+                LoadingRing.Visibility = Visibility.Visible;
+                LoadingRing.IsActive = true;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private (int PixelWidth, int PixelHeight) GetViewportPixelBounds()
+    {
+        uint dpi = NativeMethods.GetDpiForWindow(_hwnd);
+        double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+
+        double dipW = ViewportHost.ActualWidth > 100 ? ViewportHost.ActualWidth - 24 : _appWindow.Size.Width - 24;
+        double dipH = ViewportHost.ActualHeight > 100 ? ViewportHost.ActualHeight - 24 : _appWindow.Size.Height - 96;
+
+        int pxW = Math.Clamp((int)Math.Ceiling(dipW * scale), 320, 2560);
+        int pxH = Math.Clamp((int)Math.Ceiling(dipH * scale), 240, 1600);
+        return (pxW, pxH);
+    }
+
+    private async Task LoadSvgAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
+    {
+        var (maxW, maxH) = GetViewportPixelBounds();
+        var svg = new SvgImageSource
+        {
+            RasterizePixelWidth = maxW,
+            RasterizePixelHeight = maxH,
+        };
+
+        var file = await StorageFile.GetFileFromPathAsync(filePath).AsTask(ct);
+        using var stream = await file.OpenReadAsync().AsTask(ct);
+        ct.ThrowIfCancellationRequested();
+
+        var status = await svg.SetSourceAsync(stream).AsTask(ct);
+        if (status != SvgImageSourceLoadStatus.Success)
+        {
+            throw new InvalidOperationException($"SVG load status: {status}");
+        }
+
+        ShowOnlyPanel(ImagePanel);
+        PreviewImage.Source = svg;
+        UpdateDetailsStrip(details, "Vector SVG");
+    }
+
+    private async Task LoadImageAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
+    {
+        var (maxW, maxH) = GetViewportPixelBounds();
+        var decoded = await ImagePreviewDecoder.DecodeAsync(filePath, maxW, maxH, ct);
+        ct.ThrowIfCancellationRequested();
+
+        ShowOnlyPanel(ImagePanel);
+
+        if (decoded.UseAnimatedBitmapImage)
+        {
+            var bmp = new BitmapImage
+            {
+                DecodePixelWidth = decoded.DecodedWidth,
+                DecodePixelHeight = decoded.DecodedHeight,
+                DecodePixelType = DecodePixelType.Physical,
+            };
+            var file = await StorageFile.GetFileFromPathAsync(filePath).AsTask(ct);
+            using var stream = await file.OpenReadAsync().AsTask(ct);
+            ct.ThrowIfCancellationRequested();
+            await bmp.SetSourceAsync(stream).AsTask(ct);
+            PreviewImage.Source = bmp;
+        }
+        else if (decoded.BgraPixels is not null)
+        {
+            PreviewImage.Source = FileDetailsService.CreateWriteableBitmapFromBgra(
+                decoded.BgraPixels,
+                decoded.DecodedWidth,
+                decoded.DecodedHeight);
+        }
+
+        UpdateDetailsStrip(details, $"{decoded.NaturalWidth} × {decoded.NaturalHeight} px");
+    }
+
+    private async Task LoadVideoAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
+    {
+        var file = await StorageFile.GetFileFromPathAsync(filePath).AsTask(ct);
+        var props = await file.Properties.GetVideoPropertiesAsync().AsTask(ct);
+        ct.ThrowIfCancellationRequested();
+
+        ShowOnlyPanel(VideoPanel);
+
+        var player = new MediaPlayer { AutoPlay = _autoPlayMedia };
+        var mpe = new MediaPlayerElement
+        {
+            AreTransportControlsEnabled = true,
+            Stretch = Stretch.Uniform,
+            AutoPlay = _autoPlayMedia,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+        };
+        mpe.SetMediaPlayer(player);
+        player.Source = MediaSource.CreateFromStorageFile(file);
+        if (_autoPlayMedia)
+        {
+            player.Play();
+        }
+
+        _activeMediaPlayer = player;
+        _activeMediaElement = mpe;
+        VideoPanel.Children.Add(mpe);
+
+        var metrics = new List<string>();
+        if (props.Width > 0 && props.Height > 0) metrics.Add($"{props.Width} × {props.Height}");
+        if (props.Duration > TimeSpan.Zero) metrics.Add(FormatDuration(props.Duration));
+        UpdateDetailsStrip(details, metrics.Count > 0 ? string.Join(" · ", metrics) : null);
+    }
+
+    private async Task LoadAudioAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
+    {
+        var meta = await AudioMetadataLoader.LoadAsync(filePath, ct);
+        var file = await StorageFile.GetFileFromPathAsync(filePath).AsTask(ct);
+        ct.ThrowIfCancellationRequested();
+
+        ShowOnlyPanel(AudioPanel);
+
+        AudioTitleText.Text = meta.Title;
+        AudioArtistText.Text = meta.Artist;
+
+        var subParts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(meta.Album)) subParts.Add(meta.Album);
+        if (meta.Year > 0) subParts.Add(meta.Year.ToString());
+        if (meta.BitrateKbps > 0) subParts.Add($"{meta.BitrateKbps} kbps");
+        AudioAlbumText.Text = string.Join(" · ", subParts);
+
+        if (meta.AlbumArt is not null)
+        {
+            AudioAlbumArt.Source = meta.AlbumArt;
+            AudioAlbumArt.Visibility = Visibility.Visible;
+            AudioDefaultGlyph.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            AudioAlbumArt.Source = null;
+            AudioAlbumArt.Visibility = Visibility.Collapsed;
+            AudioDefaultGlyph.Visibility = Visibility.Visible;
+        }
+
+        var player = new MediaPlayer { AutoPlay = _autoPlayMedia };
+        var mpe = new MediaPlayerElement
+        {
+            AreTransportControlsEnabled = true,
+            AutoPlay = _autoPlayMedia,
+            Height = 68,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        mpe.TransportControls.IsCompact = true;
+        mpe.TransportControls.IsZoomButtonVisible = false;
+        mpe.SetMediaPlayer(player);
+        player.Source = MediaSource.CreateFromStorageFile(file);
+        if (_autoPlayMedia)
+        {
+            player.Play();
+        }
+
+        _activeMediaPlayer = player;
+        _activeMediaElement = mpe;
+        AudioPlayerHost.Children.Add(mpe);
+
+        var metrics = new List<string>();
+        if (meta.Duration > TimeSpan.Zero) metrics.Add(FormatDuration(meta.Duration));
+        if (meta.BitrateKbps > 0) metrics.Add($"{meta.BitrateKbps} kbps");
+        UpdateDetailsStrip(details, metrics.Count > 0 ? string.Join(" · ", metrics) : null);
+    }
+
+    private async Task LoadPdfAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
+    {
+        var (maxW, maxH) = GetViewportPixelBounds();
+        var session = new PdfPreviewSession();
+        _pdfSession = session;
+
+        var firstPage = await session.OpenAndRenderFirstPageAsync(filePath, maxW, maxH, ct);
+        ct.ThrowIfCancellationRequested();
+
+        ShowOnlyPanel(PdfPanel);
+        ApplyPdfPageResult(firstPage, details);
+    }
+
+    private void ApplyPdfPageResult(PdfPageRenderResult page, FileDetailsInfo details)
+    {
+        PdfPageImage.Source = FileDetailsService.CreateWriteableBitmapFromBgra(page.BgraPixels, page.Width, page.Height);
+        PdfPageIndicator.Text = $"Page {page.PageIndex + 1} of {page.PageCount}";
+        PdfPrevButton.IsEnabled = page.PageIndex > 0;
+        PdfNextButton.IsEnabled = page.PageIndex < page.PageCount - 1;
+        UpdateDetailsStrip(details, $"{page.PageCount} {(page.PageCount == 1 ? "page" : "pages")}");
+    }
+
+    private async void NavigatePdfPageAsync(int delta)
+    {
+        if (_pdfSession is null || _currentDetails is null) return;
+        int next = Math.Clamp(_pdfSession.CurrentPageIndex + delta, 0, Math.Max(0, _pdfSession.PageCount - 1));
+        if (next == _pdfSession.CurrentPageIndex) return;
+
+        _auxCts?.Cancel();
+        _auxCts?.Dispose();
+        _auxCts = new CancellationTokenSource();
+        var ct = _auxCts.Token;
+
+        try
+        {
+            var result = await _pdfSession.RenderPageAsync(next, ct);
+            if (!ct.IsCancellationRequested && result is not null && _currentDetails is not null)
+            {
+                ApplyPdfPageResult(result, _currentDetails);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private async Task LoadTextAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
+    {
+        var data = await TextPreviewLoader.LoadInitialAsync(filePath, ct);
+        ct.ThrowIfCancellationRequested();
+
+        ShowOnlyPanel(TextPanel);
+        ApplyTextData(data, details);
+    }
+
+    private void ApplyTextData(TextPreviewData data, FileDetailsInfo details)
+    {
+        TextPreviewBox.Text = data.Content;
+        if (data.IsTruncated)
+        {
+            TextTruncatedInfo.Text = $"Showing first {ArchiveEntryInfo.FormatByteSize(data.LoadedBytes)} of {ArchiveEntryInfo.FormatByteSize(data.TotalBytes)}";
+            TextTruncatedBanner.Visibility = Visibility.Visible;
+            LoadRestTextButton.IsEnabled = true;
+        }
+        else
+        {
+            TextTruncatedBanner.Visibility = Visibility.Collapsed;
+        }
+
+        string lineSuffix = data.IsTruncated ? $"{data.LineCount:N0}+ lines" : $"{data.LineCount:N0} lines";
+        UpdateDetailsStrip(details, $"{data.EncodingName} · {lineSuffix}");
+    }
+
+    private async Task LoadOfficeAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
+    {
+        string ext = Path.GetExtension(filePath).ToLowerInvariant();
+        bool shellHandlerAttempted = false;
+
+        // 1. Primary: Native Windows Shell IPreviewHandler (Microsoft Word / Excel / PowerPoint previewer)
+        //    renders full visual documents, images, slides, and spreadsheets inside a framed inset card.
+        if (ShellPreviewHandlerHost.HasPreviewHandler(ext))
+        {
+            shellHandlerAttempted = true;
+            // Yield once so titlebar/icon/loading state paints before out-of-proc Office previewer attaches.
+            await Task.Yield();
+            ct.ThrowIfCancellationRequested();
+
+            if (TryActivateShellPreviewHandler(filePath))
+            {
+                UpdateDetailsStrip(details, "Native Office Preview");
+                return;
+            }
+        }
+
+        // 2. OpenXML fallback (when Office isn't installed or Protected View / Mark-of-the-Web blocks Shell preview).
+        if (ext is ".docx" or ".xlsx" or ".pptx")
+        {
+            var data = await OfficePreviewLoader.LoadAsync(filePath, ct);
+            ct.ThrowIfCancellationRequested();
+
+            // Visual Slide Deck viewer for PowerPoint (.pptx)
+            if (ext == ".pptx" && data.Slides is { Count: > 0 } slides)
+            {
+                _currentSlides = slides;
+                _currentSlideIndex = 0;
+                ShowOnlyPanel(SlideDeckPanel);
+
+                if (shellHandlerAttempted)
+                {
+                    SlideNoticeText.Text = "Windows Protected View blocked the native PowerPoint previewer (downloaded file). Showing visual slide preview — unblock in file Properties for full PowerPoint rendering.";
+                    SlideNoticeBanner.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    SlideNoticeBanner.Visibility = Visibility.Collapsed;
+                }
+
+                await RenderCurrentSlideAsync(filePath, details, ct);
+                return;
+            }
+
+            ShowOnlyPanel(OfficePanel);
+            OfficeTitleText.Text = !string.IsNullOrWhiteSpace(data.Title) ? data.Title : details.FileName;
+
+            var metaParts = new List<string> { data.DocumentKind };
+            if (!string.IsNullOrWhiteSpace(data.Author)) metaParts.Add($"Author: {data.Author}");
+            if (!string.IsNullOrWhiteSpace(data.UnitCountLabel)) metaParts.Add(data.UnitCountLabel);
+            OfficeMetaText.Text = string.Join(" · ", metaParts);
+
+            OfficeContentBox.Text = string.IsNullOrWhiteSpace(data.PreviewText)
+                ? "(No extractable text content in this document.)"
+                : data.IsTruncated
+                    ? data.PreviewText + "\n\n[Preview truncated for responsiveness]"
+                    : data.PreviewText;
+
+            UseShellPreviewButton.Visibility = data.CanUseShellPreviewHandler ? Visibility.Visible : Visibility.Collapsed;
+            UpdateDetailsStrip(details, data.UnitCountLabel ?? data.DocumentKind);
+            return;
+        }
+
+        await LoadSummaryAsync(filePath, details, ct);
+    }
+
+    private async Task RenderCurrentSlideAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
+    {
+        if (_currentSlides is null || _currentSlides.Count == 0) return;
+
+        int idx = Math.Clamp(_currentSlideIndex, 0, _currentSlides.Count - 1);
+        _currentSlideIndex = idx;
+        var slide = _currentSlides[idx];
+
+        SlideTitleText.Text = slide.Title;
+        SlidePageIndicator.Text = $"Slide {slide.SlideNumber} of {_currentSlides.Count}";
+        SlidePrevButton.IsEnabled = idx > 0;
+        SlideNextButton.IsEnabled = idx < _currentSlides.Count - 1;
+
+        if (slide.BodyLines.Count > 0)
+        {
+            SlideBodyText.Text = string.Join("\n", slide.BodyLines);
+            SlideBodyText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            SlideBodyText.Text = string.Empty;
+            SlideBodyText.Visibility = Visibility.Collapsed;
+        }
+
+        // Apply slide background color if specified in the slide XML
+        if (!string.IsNullOrWhiteSpace(slide.BackgroundHex)
+            && slide.BackgroundHex.Length == 6
+            && byte.TryParse(slide.BackgroundHex.AsSpan(0, 2), System.Globalization.NumberStyles.HexNumber, null, out byte r)
+            && byte.TryParse(slide.BackgroundHex.AsSpan(2, 2), System.Globalization.NumberStyles.HexNumber, null, out byte g)
+            && byte.TryParse(slide.BackgroundHex.AsSpan(4, 2), System.Globalization.NumberStyles.HexNumber, null, out byte b))
+        {
+            SlideCardBorder.Background = new SolidColorBrush(Color.FromArgb(255, r, g, b));
+            double luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+            var ink = new SolidColorBrush(luminance < 135 ? Colors.White : Color.FromArgb(255, 24, 24, 24));
+            var subInk = new SolidColorBrush(luminance < 135 ? Color.FromArgb(230, 235, 235, 235) : Color.FromArgb(220, 56, 56, 56));
+            SlideTitleText.Foreground = ink;
+            SlideBodyText.Foreground = subInk;
+        }
+        else
+        {
+            SlideCardBorder.ClearValue(Border.BackgroundProperty);
+            SlideTitleText.ClearValue(TextBlock.ForegroundProperty);
+            SlideBodyText.ClearValue(TextBlock.ForegroundProperty);
+        }
+
+        // Lazily decode only the primary embedded image for the current slide, capped to viewport bounds.
+        SlideHeroImage.Source = null;
+        SlideHeroImage.Visibility = Visibility.Collapsed;
+
+        if (slide.MediaEntryPaths.Count > 0)
+        {
+            try
+            {
+                var (maxW, maxH) = GetViewportPixelBounds();
+                var decoded = await OfficePreviewLoader.LoadEmbeddedMediaImageAsync(
+                    filePath,
+                    slide.MediaEntryPaths[0],
+                    Math.Min(maxW, 1280),
+                    Math.Min(maxH, 720),
+                    ct);
+
+                if (!ct.IsCancellationRequested && decoded is { } img)
+                {
+                    SlideHeroImage.Source = FileDetailsService.CreateWriteableBitmapFromBgra(img.BgraPixels, img.Width, img.Height);
+                    SlideHeroImage.Visibility = Visibility.Visible;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Ignore unsupported embedded media format (e.g., EMF/WMF).
+            }
+        }
+
+        UpdateDetailsStrip(details, $"Slide {slide.SlideNumber} of {_currentSlides.Count}");
+    }
+
+    private async void NavigateSlideAsync(int delta)
+    {
+        if (_currentSlides is null || _currentSlides.Count == 0 || _currentDetails is null || string.IsNullOrEmpty(_currentFilePath))
+        {
+            return;
+        }
+
+        int next = Math.Clamp(_currentSlideIndex + delta, 0, _currentSlides.Count - 1);
+        if (next == _currentSlideIndex) return;
+        _currentSlideIndex = next;
+
+        _auxCts?.Cancel();
+        _auxCts?.Dispose();
+        _auxCts = new CancellationTokenSource();
+        try
+        {
+            await RenderCurrentSlideAsync(_currentFilePath, _currentDetails, _auxCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private bool TryActivateShellPreviewHandler(string filePath)
+    {
+        _shellPreviewHost ??= new ShellPreviewHandlerHost();
+        var bounds = GetViewportScreenRect();
+        if (_shellPreviewHost.TryAttach(_hwnd, filePath, bounds, _isPinned, _isDarkTheme))
+        {
+            ShowOnlyPanel(ShellPreviewFramePanel);
+            return true;
+        }
+        return false;
+    }
+
+    private NativeMethods.RECT GetViewportScreenRect()
+    {
+        uint dpi = NativeMethods.GetDpiForWindow(_hwnd);
+        double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+
+        // 13 DIP inset aligns cleanly inside ShellPreviewFramePanel's 12px padding + 1px card border.
+        int inset = (int)Math.Round(13 * scale);
+        int topOffset = (int)Math.Round(40 * scale) + inset;
+        int bottomOffset = (int)Math.Round(28 * scale) + inset;
+        int clientW = Math.Max(1, _appWindow.ClientSize.Width - inset * 2);
+        int clientH = Math.Max(1, _appWindow.ClientSize.Height - topOffset - bottomOffset);
+
+        var origin = new NativeMethods.POINT { X = inset, Y = topOffset };
+        NativeMethods.ClientToScreen(_hwnd, ref origin);
+
+        return new NativeMethods.RECT
+        {
+            Left = origin.X,
+            Top = origin.Y,
+            Right = origin.X + clientW,
+            Bottom = origin.Y + clientH,
+        };
+    }
+
+    private async Task LoadArchiveAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
+    {
+        var data = await ArchivePreviewLoader.LoadAsync(filePath, ct);
+        ct.ThrowIfCancellationRequested();
+
+        ShowOnlyPanel(ArchivePanel);
+        ArchiveListView.ItemsSource = data.Entries;
+
+        string countStr = data.IsTruncated
+            ? $"Showing {data.Entries.Count:N0} of {data.TotalEntryCount:N0} items"
+            : $"{data.TotalEntryCount:N0} {(data.TotalEntryCount == 1 ? "item" : "items")}";
+        string unpacked = data.TotalUncompressedBytes > 0
+            ? $" · {ArchiveEntryInfo.FormatByteSize(data.TotalUncompressedBytes)} unpacked"
+            : string.Empty;
+
+        UpdateDetailsStrip(details, $"{countStr}{unpacked}");
+    }
+
+    private async Task LoadFontAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
+    {
+        var data = await FontPreviewLoader.LoadAsync(filePath, ct);
+        ct.ThrowIfCancellationRequested();
+
+        ShowOnlyPanel(FontPanel);
+        FontHeaderTitle.Text = $"{data.FamilyName} — {data.SubfamilyName}";
+
+        var meta = new List<string> { data.FormatLabel };
+        if (!string.IsNullOrWhiteSpace(data.Version)) meta.Add(data.Version);
+        if (!string.IsNullOrWhiteSpace(data.Designer)) meta.Add(data.Designer);
+        if (data.TableCount > 0) meta.Add($"{data.TableCount} tables");
+        if (!string.IsNullOrWhiteSpace(data.Copyright)) meta.Add(data.Copyright);
+        FontHeaderMeta.Text = string.Join(" · ", meta);
+
+        if (!string.IsNullOrEmpty(data.RenderFontFamilyUri))
+        {
+            var ff = new FontFamily(data.RenderFontFamilyUri);
+            FontSpecimenLarge.FontFamily = ff;
+            FontSpecimenMedium.FontFamily = ff;
+            FontSpecimenSmall.FontFamily = ff;
+            FontSpecimenBody.FontFamily = ff;
+            FontSpecimenStack.Visibility = Visibility.Visible;
+            FontNoticeText.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            FontSpecimenStack.Visibility = Visibility.Collapsed;
+            FontNoticeText.Text = "Web font container previewed from header metadata (install or convert to TTF/OTF for DirectWrite specimen rendering).";
+            FontNoticeText.Visibility = Visibility.Visible;
+        }
+
+        UpdateDetailsStrip(details, data.FormatLabel);
+    }
+
+    private async Task LoadSummaryAsync(string filePath, FileDetailsInfo details, CancellationToken ct, string? errorNote = null)
+    {
+        var largeIcon = await Task.Run(() => FileDetailsService.ExtractShellIconBgra(filePath, details.IsDirectory, largeIcon: true), ct);
+        ct.ThrowIfCancellationRequested();
+
+        ShowOnlyPanel(SummaryPanel);
+        if (largeIcon is { } ic)
+        {
+            SummaryFileIcon.Source = FileDetailsService.CreateWriteableBitmapFromBgra(ic.Pixels, ic.Width, ic.Height);
+        }
+
+        SummaryFileName.Text = details.FileName;
+        SummaryFileType.Text = string.IsNullOrEmpty(errorNote) ? details.FileType : $"{details.FileType} (Preview fallback)";
+        SummarySizeText.Text = details.IsDirectory
+            ? details.FormattedSize
+            : $"{details.FormattedSize} ({details.SizeBytes:N0} bytes)";
+        SummaryModifiedText.Text = FormatTimestamp(details.ModifiedAt);
+        SummaryCreatedText.Text = FormatTimestamp(details.CreatedAt);
+        SummaryAttributesText.Text = details.Attributes.ToString();
+
+        if (details.IsDirectory)
+        {
+            SummaryHashLabel.Visibility = Visibility.Collapsed;
+            SummaryHashText.Visibility = Visibility.Collapsed;
+            ComputeHashButton.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            SummaryHashLabel.Visibility = Visibility.Visible;
+            SummaryHashText.Visibility = Visibility.Visible;
+
+            // Avoid reading multi-hundred-MB unknown binaries into memory automatically;
+            // auto-hash only small files (<= 64 MB) and offer a manual Compute button above that.
+            if (details.SizeBytes <= 64 * 1024 * 1024)
+            {
+                ComputeHashButton.Visibility = Visibility.Collapsed;
+                SummaryHashText.Text = "Computing...";
+                _ = ComputeHashForSummaryAsync(filePath, ct);
+            }
+            else
+            {
+                SummaryHashText.Text = "File larger than 64 MB";
+                ComputeHashButton.Visibility = Visibility.Visible;
+            }
+        }
+
+        UpdateDetailsStrip(details, null);
+    }
+
+    private async Task ComputeHashForSummaryAsync(string filePath, CancellationToken ct)
+    {
+        try
+        {
+            string hash = await FileDetailsService.ComputeSha256Async(filePath, ct);
+            if (!ct.IsCancellationRequested && string.Equals(_currentFilePath, filePath, StringComparison.OrdinalIgnoreCase))
+            {
+                SummaryHashText.Text = hash;
+                ComputeHashButton.Visibility = Visibility.Collapsed;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+            if (!ct.IsCancellationRequested)
+            {
+                SummaryHashText.Text = "Unavailable";
+            }
+        }
+    }
+
+    // ---- Resource Teardown & Helpers ----
+
+    private void ReleaseAllPreviewResources()
+    {
+        _shellPreviewHost?.Unload();
+        DisposeActiveMediaPlayer();
+
+        _pdfSession?.Dispose();
+        _pdfSession = null;
+        _currentSlides = null;
+        _currentSlideIndex = 0;
+
+        PreviewImage.Source = null;
+        PdfPageImage.Source = null;
+        SlideHeroImage.Source = null;
+        TitleFileIcon.Source = null;
+        SummaryFileIcon.Source = null;
+        AudioAlbumArt.Source = null;
+        ArchiveListView.ItemsSource = null;
+        TextPreviewBox.Text = string.Empty;
+        OfficeContentBox.Text = string.Empty;
+
+        HideAllPanels();
+    }
+
+    private void DisposeActiveMediaPlayer()
+    {
+        if (_activeMediaElement is not null)
+        {
+            try { _activeMediaElement.SetMediaPlayer(null); } catch { }
+            VideoPanel.Children.Clear();
+            AudioPlayerHost.Children.Clear();
+            _activeMediaElement = null;
+        }
+
+        if (_activeMediaPlayer is not null)
+        {
+            try
+            {
+                _activeMediaPlayer.Pause();
+                _activeMediaPlayer.Source = null;
+                _activeMediaPlayer.Dispose();
+            }
+            catch
+            {
+                // Ignore teardown race.
+            }
+            _activeMediaPlayer = null;
+        }
+    }
+
+    private void CancelAllPendingLoads()
+    {
+        if (_loadCts is not null)
+        {
+            _loadCts.Cancel();
+            _loadCts.Dispose();
+            _loadCts = null;
+        }
+
+        if (_auxCts is not null)
+        {
+            _auxCts.Cancel();
+            _auxCts.Dispose();
+            _auxCts = null;
+        }
+    }
+
+    private void HideAllPanels()
+    {
+        ImagePanel.Visibility = Visibility.Collapsed;
+        VideoPanel.Visibility = Visibility.Collapsed;
+        AudioPanel.Visibility = Visibility.Collapsed;
+        PdfPanel.Visibility = Visibility.Collapsed;
+        TextPanel.Visibility = Visibility.Collapsed;
+        ShellPreviewFramePanel.Visibility = Visibility.Collapsed;
+        SlideDeckPanel.Visibility = Visibility.Collapsed;
+        OfficePanel.Visibility = Visibility.Collapsed;
+        ArchivePanel.Visibility = Visibility.Collapsed;
+        FontPanel.Visibility = Visibility.Collapsed;
+        SummaryPanel.Visibility = Visibility.Collapsed;
+    }
+
+    private void ShowOnlyPanel(UIElement panel)
+    {
+        HideAllPanels();
+        panel.Visibility = Visibility.Visible;
+    }
+
+    private void UpdateDetailsStrip(FileDetailsInfo details, string? extraMetric)
+    {
+        var left = new List<string> { details.FileType, details.FormattedSize };
+        if (details.ModifiedAt > DateTimeOffset.MinValue)
+        {
+            left.Add($"Modified {details.ModifiedAt.ToLocalTime():yyyy-MM-dd HH:mm}");
+        }
+        DetailsLeftText.Text = string.Join("  ·  ", left);
+        DetailsRightText.Text = extraMetric ?? string.Empty;
+    }
+
+    private static string FormatDuration(TimeSpan duration) =>
+        duration.TotalHours >= 1
+            ? duration.ToString(@"h\:mm\:ss")
+            : duration.ToString(@"mm\:ss");
+
+    private static string FormatTimestamp(DateTimeOffset dto) =>
+        dto > DateTimeOffset.MinValue ? dto.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") : "—";
+
+    // ---- CommandBar & UI Events ----
+
+    private void TitleDragArea_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (e.GetCurrentPoint(TitleDragArea).Properties.IsLeftButtonPressed)
+        {
+            NativeMethods.ReleaseCapture();
+            NativeMethods.SendMessageW(_hwnd, NativeMethods.WM_NCLBUTTONDOWN, NativeMethods.HTCAPTION, 0);
+        }
+    }
+
+    private void OpenWithButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_currentFilePath) || Directory.Exists(_currentFilePath)) return;
+
+        _suppressFocusLostClose = true;
+        try
+        {
+            var info = new NativeMethods.OPENASINFO
+            {
+                pcszFile = _currentFilePath,
+                pcszClass = null,
+                oaifInFlags = NativeMethods.OAIF_ALLOW_REGISTRATION | NativeMethods.OAIF_EXEC,
+            };
+            NativeMethods.SHOpenWithDialog(_hwnd, ref info);
+        }
+        finally
+        {
+            _suppressFocusLostClose = false;
+        }
+    }
+
+    private void OpenDefaultButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_currentFilePath)) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo(_currentFilePath) { UseShellExecute = true });
+            if (!_isPinned)
+            {
+                ClosePreview();
+            }
+        }
+        catch
+        {
+            // Ignore shell launch failures.
+        }
+    }
+
+    private async void ShareButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_currentFilePath) || Directory.Exists(_currentFilePath)) return;
+
+        _suppressFocusLostClose = true;
+        try
+        {
+            var file = await StorageFile.GetFileFromPathAsync(_currentFilePath);
+            var interop = DataTransferManager.As<IDataTransferManagerInterop>();
+            Guid dtmIid = new("A5CAEE9B-8708-49D1-8D36-67D25A8DA00C");
+            if (interop.GetForWindow(_hwnd, dtmIid, out nint dtmPtr) != 0 || dtmPtr == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                var dtm = WinRT.MarshalInterface<DataTransferManager>.FromAbi(dtmPtr);
+                void OnDataRequested(DataTransferManager s, DataRequestedEventArgs args)
+                {
+                    s.DataRequested -= OnDataRequested;
+                    args.Request.Data.Properties.Title = file.Name;
+                    args.Request.Data.SetStorageItems(new IStorageItem[] { file });
+                }
+
+                dtm.DataRequested += OnDataRequested;
+                interop.ShowShareUIForWindow(_hwnd);
+                await Task.Delay(400);
+            }
+            finally
+            {
+                Marshal.Release(dtmPtr);
+            }
+        }
+        catch
+        {
+            // Share UI unavailable on certain system configurations.
+        }
+        finally
+        {
+            _suppressFocusLostClose = false;
+        }
+    }
+
+    private void PinButton_Click(object sender, RoutedEventArgs e)
+    {
+        SetAlwaysOnTop(PinButton.IsChecked == true, raiseEvent: true);
+    }
+
+    private void CloseButton_Click(object sender, RoutedEventArgs e) => ClosePreview();
+
+    private void PdfPrevButton_Click(object sender, RoutedEventArgs e) => NavigatePdfPageAsync(-1);
+
+    private void PdfNextButton_Click(object sender, RoutedEventArgs e) => NavigatePdfPageAsync(1);
+
+    private void SlidePrevButton_Click(object sender, RoutedEventArgs e) => NavigateSlideAsync(-1);
+
+    private void SlideNextButton_Click(object sender, RoutedEventArgs e) => NavigateSlideAsync(1);
+
+    private void SlideDeckPanel_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        if (_currentSlides is null || _currentSlides.Count <= 1) return;
+
+        int delta = e.GetCurrentPoint(SlideDeckPanel).Properties.MouseWheelDelta;
+        if (delta > 0)
+        {
+            // Stop cleanly at Slide 1 (no wrap-around).
+            if (_currentSlideIndex > 0)
+            {
+                NavigateSlideAsync(-1);
+            }
+            e.Handled = true;
+        }
+        else if (delta < 0)
+        {
+            // Stop cleanly at the last slide (no wrap-around).
+            if (_currentSlideIndex < _currentSlides.Count - 1)
+            {
+                NavigateSlideAsync(1);
+            }
+            e.Handled = true;
+        }
+    }
+
+    private async void LoadRestTextButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_currentFilePath) || _currentDetails is null) return;
+        LoadRestTextButton.IsEnabled = false;
+
+        _auxCts?.Cancel();
+        _auxCts?.Dispose();
+        _auxCts = new CancellationTokenSource();
+        var ct = _auxCts.Token;
+
+        try
+        {
+            var full = await TextPreviewLoader.LoadFullAsync(_currentFilePath, ct);
+            if (!ct.IsCancellationRequested && _currentDetails is not null)
+            {
+                ApplyTextData(full, _currentDetails);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+            LoadRestTextButton.IsEnabled = true;
+        }
+    }
+
+    private void UseShellPreviewButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_currentFilePath) || _currentDetails is null) return;
+        if (TryActivateShellPreviewHandler(_currentFilePath))
+        {
+            UpdateDetailsStrip(_currentDetails, "Windows Shell Preview");
+        }
+    }
+
+    private void ComputeHashButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_currentFilePath)) return;
+        ComputeHashButton.Visibility = Visibility.Collapsed;
+        SummaryHashText.Text = "Computing...";
+
+        _auxCts?.Cancel();
+        _auxCts?.Dispose();
+        _auxCts = new CancellationTokenSource();
+        _ = ComputeHashForSummaryAsync(_currentFilePath, _auxCts.Token);
+    }
+
+    private void ViewportHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_shellPreviewHost is { IsActive: true })
+        {
+            _shellPreviewHost.UpdateBounds(GetViewportScreenRect(), _isPinned);
+        }
+    }
+
+    private void RootGrid_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (PdfPanel.Visibility == Visibility.Visible)
+        {
+            if (e.Key == VirtualKey.PageUp)
+            {
+                NavigatePdfPageAsync(-1);
+                e.Handled = true;
+            }
+            else if (e.Key == VirtualKey.PageDown)
+            {
+                NavigatePdfPageAsync(1);
+                e.Handled = true;
+            }
+        }
+        else if (SlideDeckPanel.Visibility == Visibility.Visible)
+        {
+            if (e.Key == VirtualKey.PageUp)
+            {
+                NavigateSlideAsync(-1);
+                e.Handled = true;
+            }
+            else if (e.Key == VirtualKey.PageDown)
+            {
+                NavigateSlideAsync(1);
+                e.Handled = true;
+            }
+        }
+    }
+}

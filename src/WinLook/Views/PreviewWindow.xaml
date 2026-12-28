@@ -1,0 +1,740 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="WinLook.Views.PreviewWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:models="using:WinLook.Models"
+    Title="WinLook Preview">
+
+    <Grid
+        x:Name="RootGrid"
+        Background="Transparent"
+        KeyDown="RootGrid_KeyDown">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="40" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="28" />
+        </Grid.RowDefinitions>
+
+        <!-- Compact Explorer-style Top CommandBar -->
+        <Grid
+            x:Name="TopBarGrid"
+            Grid.Row="0"
+            Padding="12,0,6,0"
+            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+            BorderThickness="0,0,0,1"
+            Background="Transparent">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Draggable Left Title Area: Shell Icon + Filename -->
+            <Grid
+                x:Name="TitleDragArea"
+                Grid.Column="0"
+                Background="Transparent"
+                PointerPressed="TitleDragArea_PointerPressed"
+                VerticalAlignment="Stretch">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+
+                <Image
+                    x:Name="TitleFileIcon"
+                    Grid.Column="0"
+                    Width="16"
+                    Height="16"
+                    Margin="0,0,8,0"
+                    VerticalAlignment="Center" />
+
+                <TextBlock
+                    x:Name="TitleFileName"
+                    Grid.Column="1"
+                    FontFamily="Segoe UI Variable"
+                    FontSize="13"
+                    FontWeight="SemiBold"
+                    TextTrimming="CharacterEllipsis"
+                    VerticalAlignment="Center"
+                    Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+            </Grid>
+
+            <!-- Right Icon-Only Actions (Segoe Fluent Icons) -->
+            <StackPanel
+                Grid.Column="1"
+                Orientation="Horizontal"
+                Spacing="2"
+                VerticalAlignment="Center">
+
+                <Button
+                    x:Name="OpenWithButton"
+                    Width="32"
+                    Height="30"
+                    Padding="0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    CornerRadius="4"
+                    ToolTipService.ToolTip="Open with..."
+                    Click="OpenWithButton_Click">
+                    <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7AC;" FontSize="14" />
+                </Button>
+
+                <Button
+                    x:Name="OpenDefaultButton"
+                    Width="32"
+                    Height="30"
+                    Padding="0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    CornerRadius="4"
+                    ToolTipService.ToolTip="Open in default app"
+                    Click="OpenDefaultButton_Click">
+                    <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8A7;" FontSize="14" />
+                </Button>
+
+                <Button
+                    x:Name="ShareButton"
+                    Width="32"
+                    Height="30"
+                    Padding="0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    CornerRadius="4"
+                    ToolTipService.ToolTip="Share"
+                    Click="ShareButton_Click">
+                    <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE72D;" FontSize="14" />
+                </Button>
+
+                <ToggleButton
+                    x:Name="PinButton"
+                    Width="32"
+                    Height="30"
+                    Padding="0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    CornerRadius="4"
+                    ToolTipService.ToolTip="Pin preview on top"
+                    Click="PinButton_Click">
+                    <FontIcon x:Name="PinButtonIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE718;" FontSize="14" />
+                </ToggleButton>
+
+                <Button
+                    x:Name="CloseButton"
+                    Width="32"
+                    Height="30"
+                    Padding="0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    CornerRadius="4"
+                    ToolTipService.ToolTip="Close (Esc / Space)"
+                    Click="CloseButton_Click">
+                    <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8BB;" FontSize="12" />
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <!-- Main Preview Viewport -->
+        <Grid
+            x:Name="ViewportHost"
+            Grid.Row="1"
+            Background="{ThemeResource LayerFillColorDefaultBrush}"
+            SizeChanged="ViewportHost_SizeChanged">
+
+            <!-- 1. Image & SVG Panel -->
+            <Grid x:Name="ImagePanel" Visibility="Collapsed" Padding="12">
+                <Image
+                    x:Name="PreviewImage"
+                    Stretch="Uniform"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center" />
+            </Grid>
+
+            <!-- 2. Video Panel (MediaPlayerElement created lazily on demand) -->
+            <Grid x:Name="VideoPanel" Visibility="Collapsed" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}" />
+
+            <!-- 3. Audio Panel (Explorer-style compact card) -->
+            <Grid x:Name="AudioPanel" Visibility="Collapsed" Padding="24">
+                <Border
+                    MaxWidth="560"
+                    Padding="20"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    CornerRadius="8"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                    <Grid RowSpacing="16">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <Grid Grid.Row="0" ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="96" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <Border
+                                Grid.Column="0"
+                                Width="96"
+                                Height="96"
+                                CornerRadius="6"
+                                Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1">
+                                <Grid>
+                                    <FontIcon
+                                        x:Name="AudioDefaultGlyph"
+                                        FontFamily="Segoe Fluent Icons"
+                                        Glyph="&#xE8D6;"
+                                        FontSize="32"
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center" />
+                                    <Image
+                                        x:Name="AudioAlbumArt"
+                                        Stretch="UniformToFill"
+                                        Visibility="Collapsed" />
+                                </Grid>
+                            </Border>
+
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
+                                <TextBlock
+                                    x:Name="AudioTitleText"
+                                    FontSize="16"
+                                    FontWeight="SemiBold"
+                                    TextTrimming="CharacterEllipsis"
+                                    MaxLines="2"
+                                    TextWrapping="Wrap" />
+                                <TextBlock
+                                    x:Name="AudioArtistText"
+                                    FontSize="13"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    TextTrimming="CharacterEllipsis" />
+                                <TextBlock
+                                    x:Name="AudioAlbumText"
+                                    FontSize="12"
+                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                    TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- Lazily hosted compact MediaPlayerElement -->
+                        <Grid x:Name="AudioPlayerHost" Grid.Row="1" MinHeight="64" />
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- 4. PDF Viewport Panel (PDFium single-page render) -->
+            <Grid x:Name="PdfPanel" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <ScrollViewer
+                    Grid.Row="0"
+                    Padding="16"
+                    HorizontalScrollBarVisibility="Auto"
+                    VerticalScrollBarVisibility="Auto"
+                    ZoomMode="Enabled"
+                    MinZoomFactor="0.5"
+                    MaxZoomFactor="3.0">
+                    <Border
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="2">
+                        <Image
+                            x:Name="PdfPageImage"
+                            Stretch="Uniform"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center" />
+                    </Border>
+                </ScrollViewer>
+
+                <Border
+                    Grid.Row="1"
+                    Padding="12,6"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,1,0,0"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
+                        <Button
+                            x:Name="PdfPrevButton"
+                            Padding="8,4"
+                            Click="PdfPrevButton_Click"
+                            ToolTipService.ToolTip="Previous page (Page Up)">
+                            <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE76B;" FontSize="12" />
+                        </Button>
+                        <TextBlock
+                            x:Name="PdfPageIndicator"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            MinWidth="90"
+                            TextAlignment="Center"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <Button
+                            x:Name="PdfNextButton"
+                            Padding="8,4"
+                            Click="PdfNextButton_Click"
+                            ToolTipService.ToolTip="Next page (Page Down)">
+                            <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE76C;" FontSize="12" />
+                        </Button>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- 5. Text & Code Panel (Monospace capped at 256 KB + Load rest) -->
+            <Grid x:Name="TextPanel" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <Border
+                    x:Name="TextTruncatedBanner"
+                    Grid.Row="0"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,0,0,1"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="TextTruncatedInfo"
+                            Grid.Column="0"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <Button
+                            x:Name="LoadRestTextButton"
+                            Grid.Column="1"
+                            Content="Load rest"
+                            FontSize="12"
+                            Padding="10,4"
+                            Click="LoadRestTextButton_Click" />
+                    </Grid>
+                </Border>
+
+                <TextBox
+                    x:Name="TextPreviewBox"
+                    Grid.Row="1"
+                    IsReadOnly="True"
+                    AcceptsReturn="True"
+                    TextWrapping="NoWrap"
+                    FontFamily="Cascadia Mono, Consolas"
+                    FontSize="13"
+                    BorderThickness="0"
+                    CornerRadius="0"
+                    Padding="12,10"
+                    Background="Transparent"
+                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                    ScrollViewer.VerticalScrollBarVisibility="Auto" />
+            </Grid>
+
+            <!-- 6a. Framed Native Shell IPreviewHandler Backdrop (for Word / Excel / PowerPoint) -->
+            <Grid x:Name="ShellPreviewFramePanel" Visibility="Collapsed" Padding="12">
+                <Border
+                    CornerRadius="6"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+            </Grid>
+
+            <!-- 6b. Visual PowerPoint Slide Deck Panel (when native Office handler declines e.g. Mark-of-the-Web) -->
+            <Grid x:Name="SlideDeckPanel" Visibility="Collapsed" PointerWheelChanged="SlideDeckPanel_PointerWheelChanged">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <Border
+                    x:Name="SlideNoticeBanner"
+                    Grid.Row="0"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,0,0,1"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <TextBlock
+                        x:Name="SlideNoticeText"
+                        FontSize="11.5"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        TextTrimming="CharacterEllipsis" />
+                </Border>
+
+                <ScrollViewer
+                    Grid.Row="1"
+                    Padding="20,16"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+                    <Border
+                        x:Name="SlideCardBorder"
+                        MaxWidth="820"
+                        MinHeight="420"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        CornerRadius="6"
+                        BorderThickness="1"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        Padding="28,24">
+                        <Grid RowSpacing="16">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <TextBlock
+                                x:Name="SlideTitleText"
+                                Grid.Row="0"
+                                FontSize="22"
+                                FontWeight="SemiBold"
+                                TextWrapping="Wrap" />
+
+                            <Image
+                                x:Name="SlideHeroImage"
+                                Grid.Row="1"
+                                MaxHeight="340"
+                                Stretch="Uniform"
+                                HorizontalAlignment="Center"
+                                Visibility="Collapsed" />
+
+                            <TextBlock
+                                x:Name="SlideBodyText"
+                                Grid.Row="2"
+                                FontSize="14"
+                                LineHeight="22"
+                                TextWrapping="Wrap"
+                                IsTextSelectionEnabled="True"
+                                Visibility="Collapsed" />
+                        </Grid>
+                    </Border>
+                </ScrollViewer>
+
+                <Border
+                    Grid.Row="2"
+                    Padding="12,6"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,1,0,0"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
+                        <Button
+                            x:Name="SlidePrevButton"
+                            Padding="8,4"
+                            Click="SlidePrevButton_Click"
+                            ToolTipService.ToolTip="Previous slide (Page Up)">
+                            <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE76B;" FontSize="12" />
+                        </Button>
+                        <TextBlock
+                            x:Name="SlidePageIndicator"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            MinWidth="96"
+                            TextAlignment="Center"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <Button
+                            x:Name="SlideNextButton"
+                            Padding="8,4"
+                            Click="SlideNextButton_Click"
+                            ToolTipService.ToolTip="Next slide (Page Down)">
+                            <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE76C;" FontSize="12" />
+                        </Button>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- 6c. Office Document Fallback Panel (OpenXML text/metadata) -->
+            <Grid x:Name="OfficePanel" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <Border
+                    Grid.Row="0"
+                    Padding="14,8"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,0,0,1"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="2">
+                            <TextBlock
+                                x:Name="OfficeTitleText"
+                                FontSize="13"
+                                FontWeight="SemiBold"
+                                TextTrimming="CharacterEllipsis" />
+                            <TextBlock
+                                x:Name="OfficeMetaText"
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <Button
+                            x:Name="UseShellPreviewButton"
+                            Grid.Column="1"
+                            Content="Shell Preview"
+                            FontSize="12"
+                            Padding="10,4"
+                            VerticalAlignment="Center"
+                            Visibility="Collapsed"
+                            Click="UseShellPreviewButton_Click" />
+                    </Grid>
+                </Border>
+
+                <TextBox
+                    x:Name="OfficeContentBox"
+                    Grid.Row="1"
+                    IsReadOnly="True"
+                    AcceptsReturn="True"
+                    TextWrapping="Wrap"
+                    FontFamily="Segoe UI Variable"
+                    FontSize="13"
+                    BorderThickness="0"
+                    CornerRadius="0"
+                    Padding="16,12"
+                    Background="Transparent"
+                    ScrollViewer.VerticalScrollBarVisibility="Auto" />
+            </Grid>
+
+            <!-- 7. Archive Details ListView Panel -->
+            <Grid x:Name="ArchivePanel" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <!-- Explorer-style Column Header -->
+                <Border
+                    Grid.Row="0"
+                    Padding="14,6"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,0,0,1"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="96" />
+                            <ColumnDefinition Width="96" />
+                            <ColumnDefinition Width="130" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Name" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock Grid.Column="1" Text="Size" FontSize="12" FontWeight="SemiBold" TextAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock Grid.Column="2" Text="Packed" FontSize="12" FontWeight="SemiBold" TextAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock Grid.Column="3" Text="Date modified" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </Grid>
+                </Border>
+
+                <ListView
+                    x:Name="ArchiveListView"
+                    Grid.Row="1"
+                    SelectionMode="None"
+                    IsItemClickEnabled="False"
+                    Padding="0,4">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="MinHeight" Value="28" />
+                            <Setter Property="Padding" Value="14,2" />
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="models:ArchiveEntryInfo">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="96" />
+                                    <ColumnDefinition Width="96" />
+                                    <ColumnDefinition Width="130" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <FontIcon FontFamily="Segoe Fluent Icons" Glyph="{x:Bind IconGlyph}" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock Text="{x:Bind RelativePath}" FontSize="12.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                </StackPanel>
+
+                                <TextBlock Grid.Column="1" Text="{x:Bind SizeText}" FontSize="12" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Grid.Column="2" Text="{x:Bind CompressedText}" FontSize="12" TextAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                <TextBlock Grid.Column="3" Text="{x:Bind ModifiedText}" FontSize="12" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+            </Grid>
+
+            <!-- 8. Font Specimen Panel -->
+            <ScrollViewer x:Name="FontPanel" Visibility="Collapsed" Padding="24,20">
+                <StackPanel Spacing="16" MaxWidth="760">
+                    <StackPanel Spacing="4">
+                        <TextBlock x:Name="FontHeaderTitle" FontSize="22" FontWeight="SemiBold" />
+                        <TextBlock x:Name="FontHeaderMeta" FontSize="12.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                    <StackPanel x:Name="FontSpecimenStack" Spacing="12">
+                        <TextBlock x:Name="FontSpecimenLarge" Text="The quick brown fox jumps over the lazy dog." FontSize="36" TextWrapping="Wrap" />
+                        <TextBlock x:Name="FontSpecimenMedium" Text="The quick brown fox jumps over the lazy dog. 0123456789" FontSize="22" TextWrapping="Wrap" />
+                        <TextBlock x:Name="FontSpecimenSmall" Text="ABCDEFGHIJKLMNOPQRSTUVWXYZ&#x0A;abcdefghijklmnopqrstuvwxyz&#x0A;0123456789 !@#$%^&amp;*()_+-=[]{}|;:',.&lt;&gt;/?&quot;" FontSize="15" TextWrapping="Wrap" LineHeight="24" />
+                        <TextBlock x:Name="FontSpecimenBody" Text="Pack my box with five dozen liquor jugs. Sphinx of black quartz, judge my vow. How vexingly quick daft zebras jump!" FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+
+                    <TextBlock
+                        x:Name="FontNoticeText"
+                        Visibility="Collapsed"
+                        FontSize="12"
+                        Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                        TextWrapping="Wrap" />
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- 9. Unknown Binary / Folder Summary Card -->
+            <Grid x:Name="SummaryPanel" Visibility="Collapsed" Padding="24">
+                <Border
+                    MaxWidth="520"
+                    Padding="24"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    CornerRadius="8"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                    <Grid RowSpacing="16">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <Grid Grid.Row="0" ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="48" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <Image
+                                x:Name="SummaryFileIcon"
+                                Grid.Column="0"
+                                Width="48"
+                                Height="48"
+                                VerticalAlignment="Top" />
+
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                <TextBlock
+                                    x:Name="SummaryFileName"
+                                    FontSize="16"
+                                    FontWeight="SemiBold"
+                                    TextWrapping="Wrap"
+                                    MaxLines="2"
+                                    TextTrimming="CharacterEllipsis" />
+                                <TextBlock
+                                    x:Name="SummaryFileType"
+                                    FontSize="13"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Grid.Row="1" Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                        <Grid Grid.Row="2" RowSpacing="8" ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="96" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Size" FontSize="12.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock x:Name="SummarySizeText" Grid.Row="0" Grid.Column="1" FontSize="12.5" IsTextSelectionEnabled="True" />
+
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Modified" FontSize="12.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock x:Name="SummaryModifiedText" Grid.Row="1" Grid.Column="1" FontSize="12.5" IsTextSelectionEnabled="True" />
+
+                            <TextBlock Grid.Row="2" Grid.Column="0" Text="Created" FontSize="12.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock x:Name="SummaryCreatedText" Grid.Row="2" Grid.Column="1" FontSize="12.5" IsTextSelectionEnabled="True" />
+
+                            <TextBlock Grid.Row="3" Grid.Column="0" Text="Attributes" FontSize="12.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock x:Name="SummaryAttributesText" Grid.Row="3" Grid.Column="1" FontSize="12.5" />
+
+                            <TextBlock x:Name="SummaryHashLabel" Grid.Row="4" Grid.Column="0" Text="SHA-256" FontSize="12.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <StackPanel Grid.Row="4" Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                <TextBlock
+                                    x:Name="SummaryHashText"
+                                    FontFamily="Cascadia Mono, Consolas"
+                                    FontSize="11.5"
+                                    TextWrapping="Wrap"
+                                    IsTextSelectionEnabled="True"
+                                    VerticalAlignment="Center" />
+                                <Button
+                                    x:Name="ComputeHashButton"
+                                    Content="Compute"
+                                    FontSize="11.5"
+                                    Padding="8,2"
+                                    Visibility="Collapsed"
+                                    Click="ComputeHashButton_Click" />
+                            </StackPanel>
+                        </Grid>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- Subtle Loading Indicator (only shown when load exceeds 120ms) -->
+            <ProgressRing
+                x:Name="LoadingRing"
+                Width="28"
+                Height="28"
+                IsActive="False"
+                Visibility="Collapsed"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center" />
+        </Grid>
+
+        <!-- Thin Explorer-style Bottom Details Strip -->
+        <Grid
+            Grid.Row="2"
+            Padding="12,0"
+            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+            BorderThickness="0,1,0,0"
+            Background="Transparent">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <TextBlock
+                x:Name="DetailsLeftText"
+                Grid.Column="0"
+                FontSize="11.5"
+                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                TextTrimming="CharacterEllipsis"
+                VerticalAlignment="Center" />
+
+            <TextBlock
+                x:Name="DetailsRightText"
+                Grid.Column="1"
+                FontSize="11.5"
+                Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                VerticalAlignment="Center"
+                Margin="12,0,0,0" />
+        </Grid>
+    </Grid>
+</Window>

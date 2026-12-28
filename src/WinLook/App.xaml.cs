@@ -1,0 +1,68 @@
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using WinLook.Services;
+
+namespace WinLook;
+
+public partial class App : Application
+{
+    private KeepAwakeService? _keepAwake;
+    private StartupService? _startup;
+    private SettingsService? _settings;
+    private ShellExplorerService? _shellExplorer;
+    private KeyboardHookService? _keyboardHook;
+    private PreviewCoordinator? _coordinator;
+    private TrayIconService? _trayIcon;
+    private bool _exiting;
+
+    public App()
+    {
+        InitializeComponent();
+        UnhandledException += OnUnhandledException;
+    }
+
+    protected override void OnLaunched(LaunchActivatedEventArgs args)
+    {
+        var dispatcher = DispatcherQueue.GetForCurrentThread();
+
+        _keepAwake = new KeepAwakeService(dispatcher);
+        _startup = new StartupService();
+        _settings = new SettingsService();
+        _shellExplorer = new ShellExplorerService();
+        _keyboardHook = new KeyboardHookService(dispatcher);
+        _coordinator = new PreviewCoordinator(dispatcher, _keyboardHook, _shellExplorer, _settings);
+
+        _trayIcon = new TrayIconService(
+            keepAwake: _keepAwake,
+            startup: _startup,
+            getQuickPreviewEnabled: () => _coordinator.IsEnabled,
+            setQuickPreviewEnabled: enabled => _coordinator.IsEnabled = enabled,
+            getAlwaysOnTop: () => _coordinator.AlwaysOnTop,
+            setAlwaysOnTop: enabled => _coordinator.AlwaysOnTop = enabled,
+            getCloseOnFocusLost: () => _coordinator.CloseOnFocusLost,
+            setCloseOnFocusLost: enabled => _coordinator.CloseOnFocusLost = enabled,
+            getAutoPlayMedia: () => _coordinator.AutoPlayMedia,
+            setAutoPlayMedia: enabled => _coordinator.AutoPlayMedia = enabled,
+            onExitRequested: RequestExit);
+    }
+
+    private void RequestExit()
+    {
+        if (_exiting) return;
+        _exiting = true;
+
+        _trayIcon?.Dispose();
+        _coordinator?.Dispose();
+        _keyboardHook?.Dispose();
+        _shellExplorer?.Dispose();
+        _keepAwake?.Dispose();
+
+        Exit();
+    }
+
+    private void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
+    {
+        // Keep tray utility resilient against malformed files or transient shell COM errors.
+        e.Handled = true;
+    }
+}
