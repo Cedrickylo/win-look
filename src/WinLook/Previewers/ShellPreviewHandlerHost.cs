@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using Microsoft.Win32;
 using WinLook.Interop;
+using WinLook.Services;
 
 namespace WinLook.Previewers;
 
@@ -282,6 +283,8 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
                 height,
                 NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
 
+            VirtualDesktopPinService.SetPinnedOnAllDesktops(_hostHwnd, isTopMost);
+
             int previewHr = handler.DoPreview();
             if (previewHr < 0)
             {
@@ -447,6 +450,8 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
             isTopMost ? NativeMethods.HWND_TOPMOST : NativeMethods.HWND_NOTOPMOST,
             0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+
+        VirtualDesktopPinService.SetPinnedOnAllDesktops(_hostHwnd, isTopMost);
     }
 
     public void ApplyTheme(bool isDarkTheme)

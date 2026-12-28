@@ -194,6 +194,10 @@ public sealed partial class PreviewWindow : Window
     public void SetCloseOnFocusLost(bool enabled)
     {
         _closeOnFocusLost = enabled;
+        if (!enabled)
+        {
+            _castFlyoutActiveHwnd = 0;
+        }
         UpdateForegroundWinEventHook();
     }
 
@@ -253,6 +257,9 @@ public sealed partial class PreviewWindow : Window
         }
     }
 
+    private bool CanCloseOnFocusLost() =>
+        _closeOnFocusLost && _isVisible && !_isClosing && !IsFocusLostSuppressed();
+
     private void OnSystemForegroundChanged(
         nint hWinEventHook,
         uint eventType,
@@ -262,7 +269,7 @@ public sealed partial class PreviewWindow : Window
         uint dwEventThread,
         uint dwmsEventTime)
     {
-        if (!_closeOnFocusLost || !_isVisible || _isClosing || IsFocusLostSuppressed())
+        if (!CanCloseOnFocusLost())
         {
             return;
         }
@@ -296,9 +303,9 @@ public sealed partial class PreviewWindow : Window
             return true;
         }
 
-        // Ignore transient foreground hops to the Windows taskbar, system tray, or overflow popup
-        // so clicking WinLook's taskbar/tray icon does not dismiss the preview.
-        if (IsTaskbarOrTrayWindow(hwnd))
+        // Ignore transient foreground hops to the Windows taskbar, system tray, overflow popup,
+        // or Alt+Tab / Task View overlays so they do not spuriously dismiss the preview.
+        if (IsTaskbarOrTrayWindow(hwnd) || IsShellTaskSwitcherWindow(hwnd))
         {
             return true;
         }
@@ -339,6 +346,14 @@ public sealed partial class PreviewWindow : Window
             || className.Equals("Shell_SecondaryTrayWnd", StringComparison.Ordinal)
             || className.Equals("NotifyIconOverflowWindow", StringComparison.Ordinal)
             || className.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.Ordinal);
+    }
+
+    private static bool IsShellTaskSwitcherWindow(nint hwnd)
+    {
+        string className = NativeMethods.GetWindowClassName(hwnd);
+        return className.Equals("MultitaskingViewFrame", StringComparison.Ordinal)
+            || className.Equals("ForegroundStaging", StringComparison.Ordinal)
+            || className.Equals("XamlExplorerHostIslandWindow", StringComparison.Ordinal);
     }
 
     private static bool IsCastFlyoutCandidate(nint hwnd, uint pid)
@@ -396,6 +411,11 @@ public sealed partial class PreviewWindow : Window
             enabled ? NativeMethods.HWND_TOPMOST : NativeMethods.HWND_NOTOPMOST,
             0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+
+        if (_isVisible)
+        {
+            VirtualDesktopPinService.SetPinnedOnAllDesktops(_hwnd, enabled);
+        }
 
         _shellPreviewHost?.SetTopMost(enabled);
 
@@ -535,6 +555,11 @@ public sealed partial class PreviewWindow : Window
             CenterOnTargetMonitor(anchorExplorerHwnd);
             PrepareOpenAnimationState();
         }
+        else
+        {
+            ForceActivateWindow(_hwnd);
+            RootGrid.Focus(FocusState.Programmatic);
+        }
 
         _ = LoadFileInPlaceAsync(filePath);
     }
@@ -544,12 +569,50 @@ public sealed partial class PreviewWindow : Window
         if (!_isPendingReveal || _isClosing) return;
         _isPendingReveal = false;
 
+        _suppressFocusLostUntilTick = Environment.TickCount64 + 350;
         ApplySystemVisualSettings();
-        _appWindow.Show();
+        _appWindow.Show(true);
         SetAlwaysOnTop(_isPinned, raiseEvent: false);
-        NativeMethods.SetForegroundWindow(_hwnd);
+        ForceActivateWindow(_hwnd);
+        RootGrid.Focus(FocusState.Programmatic);
         PlayOpenAnimation();
         UpdateForegroundWinEventHook();
+    }
+
+    private static void ForceActivateWindow(nint hwnd)
+    {
+        if (hwnd == 0) return;
+
+        NativeMethods.ShowWindow(hwnd, NativeMethods.SW_SHOW);
+        NativeMethods.BringWindowToTop(hwnd);
+        if (NativeMethods.SetForegroundWindow(hwnd) && NativeMethods.GetForegroundWindow() == hwnd)
+        {
+            return;
+        }
+
+        nint fgHwnd = NativeMethods.GetForegroundWindow();
+        uint currentThreadId = NativeMethods.GetCurrentThreadId();
+        uint fgThreadId = fgHwnd != 0 ? NativeMethods.GetWindowThreadProcessId(fgHwnd, out _) : 0;
+
+        bool attached = false;
+        if (fgThreadId != 0 && fgThreadId != currentThreadId)
+        {
+            attached = NativeMethods.AttachThreadInput(fgThreadId, currentThreadId, true);
+        }
+
+        try
+        {
+            NativeMethods.BringWindowToTop(hwnd);
+            NativeMethods.SetForegroundWindow(hwnd);
+            NativeMethods.SetFocus(hwnd);
+        }
+        finally
+        {
+            if (attached)
+            {
+                NativeMethods.AttachThreadInput(fgThreadId, currentThreadId, false);
+            }
+        }
     }
 
     public void HotSwapFile(string filePath)
@@ -611,7 +674,7 @@ public sealed partial class PreviewWindow : Window
             return;
         }
 
-        if (!_closeOnFocusLost || !_isVisible || _isClosing || IsFocusLostSuppressed())
+        if (!CanCloseOnFocusLost())
         {
             return;
         }
@@ -625,7 +688,7 @@ public sealed partial class PreviewWindow : Window
         // or modal dialogs (Open With / Share) do not spuriously close the preview.
         await Task.Delay(75);
 
-        if (!_closeOnFocusLost || !_isVisible || _isClosing || IsFocusLostSuppressed())
+        if (!CanCloseOnFocusLost())
         {
             return;
         }
@@ -755,6 +818,10 @@ public sealed partial class PreviewWindow : Window
         _isPendingReveal = false;
         _pendingAnchorHwnd = 0;
         _isClosing = false;
+        if (_isPinned)
+        {
+            VirtualDesktopPinService.SetPinnedOnAllDesktops(_hwnd, false);
+        }
         _appWindow.Hide();
         _rootVisual.Opacity = 1f;
         _rootVisual.Scale = Vector3.One;
