@@ -1,17 +1,17 @@
-using Microsoft.UI.Dispatching;
 using WinLook.Interop;
 using WinLook.Models;
 
-namespace WinLook.Services;
+namespace WinLook.Host.Services;
 
 /// <summary>
 /// Manages Windows sleep/display prevention using Win32 SetThreadExecutionState.
-/// All calls execute on the UI thread because execution state is thread-affine.
+/// Lives permanently inside the pure Win32 host so Quick Look crashes never interrupt Keep Awake.
 /// Uses zero polling timers; a single one-shot Timer is created only for finite presets.
 /// </summary>
 public sealed class KeepAwakeService : IDisposable
 {
-    private readonly DispatcherQueue _dispatcherQueue;
+    private readonly Action<Action> _dispatchToUi;
+    private readonly int _uiThreadId;
     private Timer? _expirationTimer;
     private KeepAwakeMode _mode = KeepAwakeMode.Off;
     private KeepAwakeMode _lastActiveMode = KeepAwakeMode.KeepDisplayAwake;
@@ -23,9 +23,10 @@ public sealed class KeepAwakeService : IDisposable
 
     public KeepAwakeState CurrentState => new(_mode, _preset, _expiresAtUtc);
 
-    public KeepAwakeService(DispatcherQueue dispatcherQueue)
+    public KeepAwakeService(Action<Action> dispatchToUi)
     {
-        _dispatcherQueue = dispatcherQueue;
+        _dispatchToUi = dispatchToUi;
+        _uiThreadId = Environment.CurrentManagedThreadId;
     }
 
     public void SetMode(KeepAwakeMode mode)
@@ -53,7 +54,6 @@ public sealed class KeepAwakeService : IDisposable
         _preset = preset;
         if (_mode == KeepAwakeMode.Off)
         {
-            // Selecting a duration while Off activates the last used awake mode.
             _mode = _lastActiveMode;
         }
 
@@ -62,9 +62,9 @@ public sealed class KeepAwakeService : IDisposable
 
     private void ApplyStateOnUiThread()
     {
-        if (!_dispatcherQueue.HasThreadAccess)
+        if (Environment.CurrentManagedThreadId != _uiThreadId)
         {
-            _dispatcherQueue.TryEnqueue(ApplyStateOnUiThread);
+            _dispatchToUi(ApplyStateOnUiThread);
             return;
         }
 
@@ -72,18 +72,17 @@ public sealed class KeepAwakeService : IDisposable
 
         var flags = _mode switch
         {
-            KeepAwakeMode.KeepSystemAwake => NativeMethods.ExecutionState.Continuous | NativeMethods.ExecutionState.SystemRequired,
-            KeepAwakeMode.KeepDisplayAwake => NativeMethods.ExecutionState.Continuous | NativeMethods.ExecutionState.SystemRequired | NativeMethods.ExecutionState.DisplayRequired,
-            _ => NativeMethods.ExecutionState.Continuous,
+            KeepAwakeMode.KeepSystemAwake => SharedNativeMethods.ExecutionState.Continuous | SharedNativeMethods.ExecutionState.SystemRequired,
+            KeepAwakeMode.KeepDisplayAwake => SharedNativeMethods.ExecutionState.Continuous | SharedNativeMethods.ExecutionState.SystemRequired | SharedNativeMethods.ExecutionState.DisplayRequired,
+            _ => SharedNativeMethods.ExecutionState.Continuous,
         };
 
-        NativeMethods.SetThreadExecutionState(flags);
+        SharedNativeMethods.SetThreadExecutionState(flags);
 
         if (_mode != KeepAwakeMode.Off && _preset != KeepAwakePreset.Indefinite)
         {
             var duration = TimeSpan.FromMinutes((int)_preset);
             _expiresAtUtc = DateTimeOffset.UtcNow + duration;
-            // Single one-shot timer (period = Infinite): zero polling.
             _expirationTimer = new Timer(OnPresetExpired, null, duration, Timeout.InfiniteTimeSpan);
         }
         else
@@ -98,13 +97,13 @@ public sealed class KeepAwakeService : IDisposable
     {
         if (_disposed) return;
 
-        _dispatcherQueue.TryEnqueue(() =>
+        _dispatchToUi(() =>
         {
             if (_disposed) return;
             _mode = KeepAwakeMode.Off;
             _expiresAtUtc = null;
             CancelExpirationTimer();
-            NativeMethods.SetThreadExecutionState(NativeMethods.ExecutionState.Continuous);
+            SharedNativeMethods.SetThreadExecutionState(SharedNativeMethods.ExecutionState.Continuous);
             StateChanged?.Invoke(this, CurrentState);
         });
     }
@@ -121,14 +120,14 @@ public sealed class KeepAwakeService : IDisposable
         _disposed = true;
         CancelExpirationTimer();
 
-        if (_dispatcherQueue.HasThreadAccess)
+        if (Environment.CurrentManagedThreadId == _uiThreadId)
         {
-            NativeMethods.SetThreadExecutionState(NativeMethods.ExecutionState.Continuous);
+            SharedNativeMethods.SetThreadExecutionState(SharedNativeMethods.ExecutionState.Continuous);
         }
         else
         {
-            _dispatcherQueue.TryEnqueue(() =>
-                NativeMethods.SetThreadExecutionState(NativeMethods.ExecutionState.Continuous));
+            _dispatchToUi(() =>
+                SharedNativeMethods.SetThreadExecutionState(SharedNativeMethods.ExecutionState.Continuous));
         }
     }
 }

@@ -5,15 +5,14 @@ namespace WinLook;
 
 internal static class Program
 {
-    private const string SingleInstanceMutexName = @"Local\WinLook_SingleInstance_Mutex_v1";
+    private const string WorkerMutexName = @"Local\WinLook_PreviewWorker_Mutex_v1";
 
     [STAThread]
     private static void Main(string[] args)
     {
-        using var instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool createdNew);
+        using var instanceMutex = new Mutex(initiallyOwned: true, WorkerMutexName, out bool createdNew);
         if (!createdNew)
         {
-            // Another instance of WinLook is already running in the system tray.
             return;
         }
 

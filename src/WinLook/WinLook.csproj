@@ -9,7 +9,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <UseWinUI>true</UseWinUI>
     <WindowsPackageType>None</WindowsPackageType>
-    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
     <EnableMsixTooling>false</EnableMsixTooling>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\WinLook.ico</ApplicationIcon>
@@ -27,11 +27,11 @@
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
 
-    <AssemblyName>WinLook</AssemblyName>
+    <AssemblyName>WinLook.Preview</AssemblyName>
     <RootNamespace>WinLook</RootNamespace>
     <Version>1.0.0</Version>
     <Product>WinLook</Product>
-    <Description>Lightweight Windows 11 Keep Awake and Spacebar Quick Preview tray utility.</Description>
+    <Description>Isolated Spacebar Quick Preview worker for WinLook.</Description>
   </PropertyGroup>
 
   <ItemGroup>
@@ -41,16 +41,16 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Reference modular Windows App SDK WinUI packages only (omits ~55 MB of unused AI/ML/ONNX/DirectML/Widgets/Search DLLs) -->
+    <ProjectReference Include="..\WinLook.Shared\WinLook.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Framework-dependent Windows App SDK WinUI packages (uses shared Windows App Runtime) -->
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="2.7.2" />
     <PackageReference Include="Microsoft.WindowsAppSDK.DWrite" Version="2.7.2" />
 
-    <PackageReference Include="Docnet.Core" Version="2.6.0" />
+    <!-- Kept for .7z, .rar, .tar, .gz, .bz2, .xz archive previews -->
     <PackageReference Include="SharpCompress" Version="1.0.0" />
-
-    <!-- Architecture-specific Magick.NET-Q8 avoids shipping unused x86/ARM64/x64 native DLLs -->
-    <PackageReference Include="Magick.NET-Q8-x64" Version="15.1.2" Condition="'$(Platform)' == 'x64' OR '$(RuntimeIdentifier)' == 'win-x64'" />
-    <PackageReference Include="Magick.NET-Q8-arm64" Version="15.1.2" Condition="'$(Platform)' == 'ARM64' OR '$(RuntimeIdentifier)' == 'win-arm64'" />
   </ItemGroup>
 </Project>

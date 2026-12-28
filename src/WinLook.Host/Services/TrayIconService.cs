@@ -1,21 +1,24 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
-using WinLook.Interop;
+using WinLook.Host.Interop;
+using WinLook.Ipc;
 using WinLook.Models;
+using WinLook.Services;
 
-namespace WinLook.Services;
+namespace WinLook.Host.Services;
 
 /// <summary>
 /// Pure Win32 Shell_NotifyIconW system tray icon with native Windows 11 dark/light popup menu.
-/// Zero third-party tray library overhead and automatic TaskbarCreated recovery.
+/// Owns the hidden message window and cross-thread dispatch queue for the Win32 host.
 /// </summary>
 public sealed unsafe class TrayIconService : IDisposable
 {
-    private const uint TrayCallbackMessage = NativeMethods.WM_APP + 100;
+    private const uint TrayCallbackMessage = HostNativeMethods.WM_APP + 100;
+    private const uint DispatchQueueMessage = HostNativeMethods.WM_APP + 101;
     private const uint TrayIconId = 1;
     private const string WindowClassName = "WinLook_TrayMessageWindow_v1";
 
-    // Menu command IDs
     private const uint CmdKeepAwakeOff = 1001;
     private const uint CmdKeepAwakeSystem = 1002;
     private const uint CmdKeepAwakeDisplay = 1003;
@@ -26,6 +29,7 @@ public sealed unsafe class TrayIconService : IDisposable
     private const uint CmdPreset2h = 1104;
 
     private const uint CmdToggleQuickPreview = 1201;
+    private const uint CmdRestartQuickPreview = 1207;
     private const uint CmdToggleAlwaysOnTop = 1202;
     private const uint CmdToggleCloseOnFocusLost = 1203;
     private const uint CmdToggleAutoPlayMedia = 1204;
@@ -33,67 +37,54 @@ public sealed unsafe class TrayIconService : IDisposable
     private const uint CmdToggleStartup = 1205;
     private const uint CmdExit = 1999;
 
-    private readonly KeepAwakeService _keepAwake;
-    private readonly StartupService _startup;
-    private readonly Func<bool> _getQuickPreviewEnabled;
-    private readonly Action<bool> _setQuickPreviewEnabled;
-    private readonly Func<bool> _getAlwaysOnTop;
-    private readonly Action<bool> _setAlwaysOnTop;
-    private readonly Func<bool> _getCloseOnFocusLost;
-    private readonly Action<bool> _setCloseOnFocusLost;
-    private readonly Func<bool> _getAutoPlayMedia;
-    private readonly Action<bool> _setAutoPlayMedia;
-    private readonly Func<bool> _getAutoResizeToContent;
-    private readonly Action<bool> _setAutoResizeToContent;
-    private readonly Action _onExitRequested;
-
-    private readonly NativeMethods.WndProc _wndProcDelegate;
+    private readonly ConcurrentQueue<Action> _dispatchQueue = new();
+    private readonly HostNativeMethods.WndProc _wndProcDelegate;
     private readonly uint _taskbarCreatedMsg;
+
+    private KeepAwakeService? _keepAwake;
+    private StartupService? _startup;
+    private SettingsService? _settings;
+    private WorkerSupervisor? _supervisor;
+    private Action? _onExitRequested;
 
     private nint _hwnd;
     private nint _hIcon;
     private bool _iconAdded;
     private bool _disposed;
 
-    public event EventHandler? SystemAppearanceChanged;
+    public TrayIconService()
+    {
+        _wndProcDelegate = WndProc;
+        _taskbarCreatedMsg = HostNativeMethods.RegisterWindowMessageW("TaskbarCreated");
 
-    public TrayIconService(
+        SyncSystemMenuTheme();
+        CreateMessageWindow();
+    }
+
+    public void Attach(
         KeepAwakeService keepAwake,
         StartupService startup,
-        Func<bool> getQuickPreviewEnabled,
-        Action<bool> setQuickPreviewEnabled,
-        Func<bool> getAlwaysOnTop,
-        Action<bool> setAlwaysOnTop,
-        Func<bool> getCloseOnFocusLost,
-        Action<bool> setCloseOnFocusLost,
-        Func<bool> getAutoPlayMedia,
-        Action<bool> setAutoPlayMedia,
-        Func<bool> getAutoResizeToContent,
-        Action<bool> setAutoResizeToContent,
+        SettingsService settings,
+        WorkerSupervisor supervisor,
         Action onExitRequested)
     {
         _keepAwake = keepAwake;
         _startup = startup;
-        _getQuickPreviewEnabled = getQuickPreviewEnabled;
-        _setQuickPreviewEnabled = setQuickPreviewEnabled;
-        _getAlwaysOnTop = getAlwaysOnTop;
-        _setAlwaysOnTop = setAlwaysOnTop;
-        _getCloseOnFocusLost = getCloseOnFocusLost;
-        _setCloseOnFocusLost = setCloseOnFocusLost;
-        _getAutoPlayMedia = getAutoPlayMedia;
-        _setAutoPlayMedia = setAutoPlayMedia;
-        _getAutoResizeToContent = getAutoResizeToContent;
-        _setAutoResizeToContent = setAutoResizeToContent;
+        _settings = settings;
+        _supervisor = supervisor;
         _onExitRequested = onExitRequested;
 
-        _wndProcDelegate = WndProc;
-        _taskbarCreatedMsg = NativeMethods.RegisterWindowMessageW("TaskbarCreated");
-
-        SyncSystemMenuTheme();
-        CreateMessageWindow();
-        AddOrUpdateTrayIcon();
-
         _keepAwake.StateChanged += OnKeepAwakeStateChanged;
+        _supervisor.StatusChanged += OnWorkerStatusChanged;
+
+        AddOrUpdateTrayIcon();
+    }
+
+    public void Dispatch(Action action)
+    {
+        if (_disposed || _hwnd == 0) return;
+        _dispatchQueue.Enqueue(action);
+        HostNativeMethods.PostMessageW(_hwnd, DispatchQueueMessage, 0, 0);
     }
 
     private static void SyncSystemMenuTheme()
@@ -101,10 +92,10 @@ public sealed unsafe class TrayIconService : IDisposable
         try
         {
             bool isLightSystem = IsLightTaskbarTheme();
-            NativeMethods.SetPreferredAppMode(isLightSystem
-                ? NativeMethods.PreferredAppMode.ForceLight
-                : NativeMethods.PreferredAppMode.ForceDark);
-            NativeMethods.FlushMenuThemes();
+            HostNativeMethods.SetPreferredAppMode(isLightSystem
+                ? HostNativeMethods.PreferredAppMode.ForceLight
+                : HostNativeMethods.PreferredAppMode.ForceDark);
+            HostNativeMethods.FlushMenuThemes();
         }
         catch
         {
@@ -114,23 +105,22 @@ public sealed unsafe class TrayIconService : IDisposable
 
     private void CreateMessageWindow()
     {
-        var hInstance = NativeMethods.GetModuleHandleW(null);
-        var wc = new NativeMethods.WNDCLASSEXW
+        var hInstance = HostNativeMethods.GetModuleHandleW(null);
+        var wc = new HostNativeMethods.WNDCLASSEXW
         {
-            cbSize = (uint)Marshal.SizeOf<NativeMethods.WNDCLASSEXW>(),
+            cbSize = (uint)Marshal.SizeOf<HostNativeMethods.WNDCLASSEXW>(),
             lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate),
             hInstance = hInstance,
             lpszClassName = WindowClassName,
         };
 
-        NativeMethods.RegisterClassExW(ref wc);
+        HostNativeMethods.RegisterClassExW(ref wc);
 
-        // Top-level invisible window (not HWND_MESSAGE) so it receives TaskbarCreated and WM_SETTINGCHANGE broadcasts.
-        _hwnd = NativeMethods.CreateWindowExW(
+        _hwnd = HostNativeMethods.CreateWindowExW(
             0,
             WindowClassName,
             "WinLook Tray Host",
-            NativeMethods.WS_OVERLAPPED,
+            HostNativeMethods.WS_OVERLAPPED,
             0, 0, 0, 0,
             0,
             0,
@@ -146,7 +136,7 @@ public sealed unsafe class TrayIconService : IDisposable
         }
     }
 
-    public void RefreshVisuals()
+    private void OnWorkerStatusChanged(object? sender, WorkerStatus status)
     {
         if (!_disposed)
         {
@@ -156,7 +146,7 @@ public sealed unsafe class TrayIconService : IDisposable
 
     private void AddOrUpdateTrayIcon()
     {
-        if (_hwnd == 0) return;
+        if (_hwnd == 0 || _keepAwake is null || _supervisor is null) return;
 
         var state = _keepAwake.CurrentState;
         bool isLightTaskbar = IsLightTaskbarTheme();
@@ -165,19 +155,26 @@ public sealed unsafe class TrayIconService : IDisposable
         nint oldIcon = _hIcon;
         _hIcon = newIcon;
 
-        string previewStatus = _getQuickPreviewEnabled() ? "Quick Preview: On" : "Quick Preview: Off";
+        string previewStatus = _supervisor.Status switch
+        {
+            WorkerStatus.CrashedPaused => "Quick Preview: Paused (Crashed)",
+            WorkerStatus.Suspended => "Quick Preview: Off (Suspended)",
+            WorkerStatus.Stopped => "Quick Preview: Off",
+            _ => _supervisor.IsQuickPreviewEnabled ? "Quick Preview: On" : "Quick Preview: Off",
+        };
+
         string tooltip = $"WinLook\n{state.ToTooltipSuffix()}\n{previewStatus}";
         if (tooltip.Length >= 127)
         {
             tooltip = tooltip[..127];
         }
 
-        var nid = new NativeMethods.NOTIFYICONDATAW
+        var nid = new HostNativeMethods.NOTIFYICONDATAW
         {
-            cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATAW>(),
+            cbSize = (uint)Marshal.SizeOf<HostNativeMethods.NOTIFYICONDATAW>(),
             hWnd = _hwnd,
             uID = TrayIconId,
-            uFlags = NativeMethods.NIF_MESSAGE | NativeMethods.NIF_ICON | NativeMethods.NIF_TIP | NativeMethods.NIF_SHOWTIP,
+            uFlags = HostNativeMethods.NIF_MESSAGE | HostNativeMethods.NIF_ICON | HostNativeMethods.NIF_TIP | HostNativeMethods.NIF_SHOWTIP,
             uCallbackMessage = TrayCallbackMessage,
             hIcon = _hIcon,
             szTip = tooltip,
@@ -185,31 +182,38 @@ public sealed unsafe class TrayIconService : IDisposable
 
         if (!_iconAdded)
         {
-            if (NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_ADD, ref nid))
+            if (HostNativeMethods.Shell_NotifyIconW(HostNativeMethods.NIM_ADD, ref nid))
             {
                 _iconAdded = true;
-                nid.uTimeoutOrVersion = NativeMethods.NOTIFYICON_VERSION_4;
-                NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_SETVERSION, ref nid);
+                nid.uTimeoutOrVersion = HostNativeMethods.NOTIFYICON_VERSION_4;
+                HostNativeMethods.Shell_NotifyIconW(HostNativeMethods.NIM_SETVERSION, ref nid);
             }
         }
         else
         {
-            NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_MODIFY, ref nid);
+            HostNativeMethods.Shell_NotifyIconW(HostNativeMethods.NIM_MODIFY, ref nid);
         }
 
         if (oldIcon != 0)
         {
-            NativeMethods.DestroyIcon(oldIcon);
+            HostNativeMethods.DestroyIcon(oldIcon);
         }
     }
 
     private nint WndProc(nint hWnd, uint msg, nint wParam, nint lParam)
     {
+        if (msg == DispatchQueueMessage)
+        {
+            while (_dispatchQueue.TryDequeue(out var action))
+            {
+                action();
+            }
+            return 0;
+        }
         if (msg == TrayCallbackMessage)
         {
-            // With NOTIFYICON_VERSION_4, the event ID is in the low word of lParam.
             uint evt = (uint)(lParam.ToInt64() & 0xFFFF);
-            if (evt is NativeMethods.WM_RBUTTONUP or NativeMethods.WM_CONTEXTMENU)
+            if (evt is HostNativeMethods.WM_RBUTTONUP or HostNativeMethods.WM_CONTEXTMENU)
             {
                 ShowContextMenu();
                 return 0;
@@ -221,57 +225,56 @@ public sealed unsafe class TrayIconService : IDisposable
             AddOrUpdateTrayIcon();
             return 0;
         }
-        else if (msg is NativeMethods.WM_SETTINGCHANGE or NativeMethods.WM_THEMECHANGED or NativeMethods.WM_DWMCOLORIZATIONCOLORCHANGED)
+        else if (msg is HostNativeMethods.WM_SETTINGCHANGE or HostNativeMethods.WM_THEMECHANGED or HostNativeMethods.WM_DWMCOLORIZATIONCOLORCHANGED)
         {
             SyncSystemMenuTheme();
             AddOrUpdateTrayIcon();
-            SystemAppearanceChanged?.Invoke(this, EventArgs.Empty);
+            _supervisor?.NotifyAppearanceChanged();
         }
-        else if (msg == NativeMethods.WM_QUERYENDSESSION)
+        else if (msg == HostNativeMethods.WM_QUERYENDSESSION)
         {
             return 1;
         }
-        else if (msg == NativeMethods.WM_CLOSE || (msg == NativeMethods.WM_ENDSESSION && wParam != 0))
+        else if (msg == HostNativeMethods.WM_CLOSE || (msg == HostNativeMethods.WM_ENDSESSION && wParam != 0))
         {
-            _onExitRequested();
+            _onExitRequested?.Invoke();
             return 0;
         }
 
-        return NativeMethods.DefWindowProcW(hWnd, msg, wParam, lParam);
+        return HostNativeMethods.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
     private void ShowContextMenu()
     {
-        if (_hwnd == 0) return;
+        if (_hwnd == 0 || _keepAwake is null || _startup is null || _settings is null || _supervisor is null) return;
 
-        // Re-sync menu light/dark theme right before display so changes in Windows Settings reflect immediately.
         SyncSystemMenuTheme();
 
         var state = _keepAwake.CurrentState;
-        bool quickPreviewOn = _getQuickPreviewEnabled();
-        bool alwaysOnTopOn = _getAlwaysOnTop();
-        bool closeOnFocusLostOn = _getCloseOnFocusLost();
-        bool autoPlayMediaOn = _getAutoPlayMedia();
-        bool autoResizeOn = _getAutoResizeToContent();
+        bool quickPreviewOn = _supervisor.IsQuickPreviewEnabled;
+        bool crashedPaused = _supervisor.Status == WorkerStatus.CrashedPaused;
+        bool alwaysOnTopOn = _settings.GetAlwaysOnTop();
+        bool closeOnFocusLostOn = _settings.GetCloseOnFocusLost();
+        bool autoPlayMediaOn = _settings.GetAutoPlayMedia();
+        bool autoResizeOn = _settings.GetAutoResizeToContent();
         bool startupOn = _startup.IsEnabled();
 
-        nint hMenu = NativeMethods.CreatePopupMenu();
-        nint hKeepAwakeMenu = NativeMethods.CreatePopupMenu();
-        nint hPreviewOptionsMenu = NativeMethods.CreatePopupMenu();
+        nint hMenu = HostNativeMethods.CreatePopupMenu();
+        nint hKeepAwakeMenu = HostNativeMethods.CreatePopupMenu();
+        nint hPreviewOptionsMenu = HostNativeMethods.CreatePopupMenu();
         if (hMenu == 0 || hKeepAwakeMenu == 0 || hPreviewOptionsMenu == 0)
         {
-            if (hMenu != 0) NativeMethods.DestroyMenu(hMenu);
-            if (hKeepAwakeMenu != 0) NativeMethods.DestroyMenu(hKeepAwakeMenu);
-            if (hPreviewOptionsMenu != 0) NativeMethods.DestroyMenu(hPreviewOptionsMenu);
+            if (hMenu != 0) HostNativeMethods.DestroyMenu(hMenu);
+            if (hKeepAwakeMenu != 0) HostNativeMethods.DestroyMenu(hKeepAwakeMenu);
+            if (hPreviewOptionsMenu != 0) HostNativeMethods.DestroyMenu(hPreviewOptionsMenu);
             return;
         }
 
         try
         {
-            // Keep Awake submenu (modes + duration presets)
-            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdKeepAwakeOff, "Off");
-            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdKeepAwakeSystem, "Keep System Awake");
-            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdKeepAwakeDisplay, "Keep Display Awake");
+            HostNativeMethods.AppendMenuW(hKeepAwakeMenu, HostNativeMethods.MF_STRING, CmdKeepAwakeOff, "Off");
+            HostNativeMethods.AppendMenuW(hKeepAwakeMenu, HostNativeMethods.MF_STRING, CmdKeepAwakeSystem, "Keep System Awake");
+            HostNativeMethods.AppendMenuW(hKeepAwakeMenu, HostNativeMethods.MF_STRING, CmdKeepAwakeDisplay, "Keep Display Awake");
 
             uint activeModeCmd = state.Mode switch
             {
@@ -279,14 +282,14 @@ public sealed unsafe class TrayIconService : IDisposable
                 KeepAwakeMode.KeepDisplayAwake => CmdKeepAwakeDisplay,
                 _ => CmdKeepAwakeOff,
             };
-            NativeMethods.CheckMenuRadioItem(hKeepAwakeMenu, CmdKeepAwakeOff, CmdKeepAwakeDisplay, activeModeCmd, NativeMethods.MF_BYCOMMAND);
+            HostNativeMethods.CheckMenuRadioItem(hKeepAwakeMenu, CmdKeepAwakeOff, CmdKeepAwakeDisplay, activeModeCmd, HostNativeMethods.MF_BYCOMMAND);
 
-            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_SEPARATOR, 0, null);
+            HostNativeMethods.AppendMenuW(hKeepAwakeMenu, HostNativeMethods.MF_SEPARATOR, 0, null);
 
-            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdPresetIndefinite, "Duration: Indefinite");
-            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdPreset30m, "Duration: 30 minutes");
-            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdPreset1h, "Duration: 1 hour");
-            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdPreset2h, "Duration: 2 hours");
+            HostNativeMethods.AppendMenuW(hKeepAwakeMenu, HostNativeMethods.MF_STRING, CmdPresetIndefinite, "Duration: Indefinite");
+            HostNativeMethods.AppendMenuW(hKeepAwakeMenu, HostNativeMethods.MF_STRING, CmdPreset30m, "Duration: 30 minutes");
+            HostNativeMethods.AppendMenuW(hKeepAwakeMenu, HostNativeMethods.MF_STRING, CmdPreset1h, "Duration: 1 hour");
+            HostNativeMethods.AppendMenuW(hKeepAwakeMenu, HostNativeMethods.MF_STRING, CmdPreset2h, "Duration: 2 hours");
 
             uint activePresetCmd = state.Preset switch
             {
@@ -295,7 +298,7 @@ public sealed unsafe class TrayIconService : IDisposable
                 KeepAwakePreset.Hours2 => CmdPreset2h,
                 _ => CmdPresetIndefinite,
             };
-            NativeMethods.CheckMenuRadioItem(hKeepAwakeMenu, CmdPresetIndefinite, CmdPreset2h, activePresetCmd, NativeMethods.MF_BYCOMMAND);
+            HostNativeMethods.CheckMenuRadioItem(hKeepAwakeMenu, CmdPresetIndefinite, CmdPreset2h, activePresetCmd, HostNativeMethods.MF_BYCOMMAND);
 
             string presetShort = state.Preset switch
             {
@@ -311,56 +314,59 @@ public sealed unsafe class TrayIconService : IDisposable
                 _ => "Keep Awake (Off)",
             };
 
-            // Preview Options submenu
-            uint onTopFlags = NativeMethods.MF_STRING | (alwaysOnTopOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
-            NativeMethods.AppendMenuW(hPreviewOptionsMenu, onTopFlags, CmdToggleAlwaysOnTop, "Keep Preview Always on Top");
+            uint onTopFlags = HostNativeMethods.MF_STRING | (alwaysOnTopOn ? HostNativeMethods.MF_CHECKED : HostNativeMethods.MF_UNCHECKED);
+            HostNativeMethods.AppendMenuW(hPreviewOptionsMenu, onTopFlags, CmdToggleAlwaysOnTop, "Keep Preview Always on Top");
 
-            uint focusLostFlags = NativeMethods.MF_STRING | (closeOnFocusLostOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
-            NativeMethods.AppendMenuW(hPreviewOptionsMenu, focusLostFlags, CmdToggleCloseOnFocusLost, "Close When Focus Lost");
+            uint focusLostFlags = HostNativeMethods.MF_STRING | (closeOnFocusLostOn ? HostNativeMethods.MF_CHECKED : HostNativeMethods.MF_UNCHECKED);
+            HostNativeMethods.AppendMenuW(hPreviewOptionsMenu, focusLostFlags, CmdToggleCloseOnFocusLost, "Close When Focus Lost");
 
-            uint autoPlayFlags = NativeMethods.MF_STRING | (autoPlayMediaOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
-            NativeMethods.AppendMenuW(hPreviewOptionsMenu, autoPlayFlags, CmdToggleAutoPlayMedia, "Auto-Play Media");
+            uint autoPlayFlags = HostNativeMethods.MF_STRING | (autoPlayMediaOn ? HostNativeMethods.MF_CHECKED : HostNativeMethods.MF_UNCHECKED);
+            HostNativeMethods.AppendMenuW(hPreviewOptionsMenu, autoPlayFlags, CmdToggleAutoPlayMedia, "Auto-Play Media");
 
-            uint autoResizeFlags = NativeMethods.MF_STRING | (autoResizeOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
-            NativeMethods.AppendMenuW(hPreviewOptionsMenu, autoResizeFlags, CmdToggleAutoResizeToContent, "Auto-Resize Window to Content");
+            uint autoResizeFlags = HostNativeMethods.MF_STRING | (autoResizeOn ? HostNativeMethods.MF_CHECKED : HostNativeMethods.MF_UNCHECKED);
+            HostNativeMethods.AppendMenuW(hPreviewOptionsMenu, autoResizeFlags, CmdToggleAutoResizeToContent, "Auto-Resize Window to Content");
 
-            // Main tray menu (compact)
-            uint previewFlags = NativeMethods.MF_STRING | (quickPreviewOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
-            NativeMethods.AppendMenuW(hMenu, previewFlags, CmdToggleQuickPreview, "Spacebar Quick Preview");
-            NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_POPUP, (nuint)hKeepAwakeMenu, keepAwakeLabel);
-            NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_POPUP, (nuint)hPreviewOptionsMenu, "Preview Options");
+            if (crashedPaused)
+            {
+                HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_STRING, CmdRestartQuickPreview, "Restart Quick Preview (Paused)");
+            }
 
-            uint startupFlags = NativeMethods.MF_STRING | (startupOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
-            NativeMethods.AppendMenuW(hMenu, startupFlags, CmdToggleStartup, "Run on Startup");
+            uint previewFlags = HostNativeMethods.MF_STRING | (quickPreviewOn && !crashedPaused ? HostNativeMethods.MF_CHECKED : HostNativeMethods.MF_UNCHECKED);
+            HostNativeMethods.AppendMenuW(hMenu, previewFlags, CmdToggleQuickPreview, "Spacebar Quick Preview");
+            HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_POPUP, (nuint)hKeepAwakeMenu, keepAwakeLabel);
+            HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_POPUP, (nuint)hPreviewOptionsMenu, "Preview Options");
 
-            NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_SEPARATOR, 0, null);
-            NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_STRING, CmdExit, "Exit");
+            uint startupFlags = HostNativeMethods.MF_STRING | (startupOn ? HostNativeMethods.MF_CHECKED : HostNativeMethods.MF_UNCHECKED);
+            HostNativeMethods.AppendMenuW(hMenu, startupFlags, CmdToggleStartup, "Run on Startup");
 
-            NativeMethods.GetCursorPos(out var pt);
-            NativeMethods.SetForegroundWindow(_hwnd);
+            HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_SEPARATOR, 0, null);
+            HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_STRING, CmdExit, "Exit");
 
-            uint selected = NativeMethods.TrackPopupMenuEx(
+            HostNativeMethods.GetCursorPos(out var pt);
+            HostNativeMethods.SetForegroundWindow(_hwnd);
+
+            uint selected = HostNativeMethods.TrackPopupMenuEx(
                 hMenu,
-                NativeMethods.TPM_LEFTALIGN | NativeMethods.TPM_RIGHTBUTTON | NativeMethods.TPM_RETURNCMD | NativeMethods.TPM_NONOTIFY,
+                HostNativeMethods.TPM_LEFTALIGN | HostNativeMethods.TPM_RIGHTBUTTON | HostNativeMethods.TPM_RETURNCMD | HostNativeMethods.TPM_NONOTIFY,
                 pt.X,
                 pt.Y,
                 _hwnd,
                 0);
 
-            // Required per Win32 TrackPopupMenu docs so menu closes cleanly.
-            NativeMethods.PostMessageW(_hwnd, 0, 0, 0);
+            HostNativeMethods.PostMessageW(_hwnd, 0, 0, 0);
 
             HandleMenuCommand(selected, quickPreviewOn, alwaysOnTopOn, closeOnFocusLostOn, autoPlayMediaOn, autoResizeOn, startupOn);
         }
         finally
         {
-            // Destroying hMenu also destroys its child submenus.
-            NativeMethods.DestroyMenu(hMenu);
+            HostNativeMethods.DestroyMenu(hMenu);
         }
     }
 
     private void HandleMenuCommand(uint cmd, bool quickPreviewOn, bool alwaysOnTopOn, bool closeOnFocusLostOn, bool autoPlayMediaOn, bool autoResizeOn, bool startupOn)
     {
+        if (_keepAwake is null || _startup is null || _settings is null || _supervisor is null) return;
+
         switch (cmd)
         {
             case CmdKeepAwakeOff:
@@ -385,26 +391,34 @@ public sealed unsafe class TrayIconService : IDisposable
                 _keepAwake.SetPreset(KeepAwakePreset.Hours2);
                 break;
             case CmdToggleQuickPreview:
-                _setQuickPreviewEnabled(!quickPreviewOn);
+                _supervisor.SetQuickPreviewEnabled(!quickPreviewOn);
+                AddOrUpdateTrayIcon();
+                break;
+            case CmdRestartQuickPreview:
+                _supervisor.RestartWorker();
                 AddOrUpdateTrayIcon();
                 break;
             case CmdToggleAlwaysOnTop:
-                _setAlwaysOnTop(!alwaysOnTopOn);
+                _settings.SetAlwaysOnTop(!alwaysOnTopOn);
+                _supervisor.PushSettings();
                 break;
             case CmdToggleCloseOnFocusLost:
-                _setCloseOnFocusLost(!closeOnFocusLostOn);
+                _settings.SetCloseOnFocusLost(!closeOnFocusLostOn);
+                _supervisor.PushSettings();
                 break;
             case CmdToggleAutoPlayMedia:
-                _setAutoPlayMedia(!autoPlayMediaOn);
+                _settings.SetAutoPlayMedia(!autoPlayMediaOn);
+                _supervisor.PushSettings();
                 break;
             case CmdToggleAutoResizeToContent:
-                _setAutoResizeToContent(!autoResizeOn);
+                _settings.SetAutoResizeToContent(!autoResizeOn);
+                _supervisor.PushSettings();
                 break;
             case CmdToggleStartup:
                 _startup.SetEnabled(!startupOn);
                 break;
             case CmdExit:
-                _onExitRequested();
+                _onExitRequested?.Invoke();
                 break;
         }
     }
@@ -426,40 +440,33 @@ public sealed unsafe class TrayIconService : IDisposable
         return false;
     }
 
-    /// <summary>
-    /// Draws a clean 32x32 monochrome Fluent-style icon (rounded square frame + lens/eye center;
-    /// filled inner dot when Keep Awake is active, bright accent dot for Display Awake).
-    /// Zero external .ico asset dependency.
-    /// </summary>
     private static nint CreateTrayIconHandle(bool isLightTaskbar, bool keepAwakeActive, bool displayAwake)
     {
         const int size = 32;
-        var bmi = new NativeMethods.BITMAPINFO
+        var bmi = new HostNativeMethods.BITMAPINFO
         {
-            bmiHeader = new NativeMethods.BITMAPINFOHEADER
+            bmiHeader = new HostNativeMethods.BITMAPINFOHEADER
             {
-                biSize = (uint)Marshal.SizeOf<NativeMethods.BITMAPINFOHEADER>(),
+                biSize = (uint)Marshal.SizeOf<HostNativeMethods.BITMAPINFOHEADER>(),
                 biWidth = size,
-                biHeight = -size, // top-down
+                biHeight = -size,
                 biPlanes = 1,
                 biBitCount = 32,
-                biCompression = NativeMethods.BI_RGB,
+                biCompression = HostNativeMethods.BI_RGB,
             }
         };
 
-        nint hBitmap = NativeMethods.CreateDIBSection(0, ref bmi, NativeMethods.DIB_RGB_COLORS, out nint bits, 0, 0);
+        nint hBitmap = HostNativeMethods.CreateDIBSection(0, ref bmi, HostNativeMethods.DIB_RGB_COLORS, out nint bits, 0, 0);
         if (hBitmap == 0 || bits == 0) return 0;
 
-        nint hMask = NativeMethods.CreateBitmap(size, size, 1, 1, 0);
+        nint hMask = HostNativeMethods.CreateBitmap(size, size, 1, 1, 0);
         try
         {
             uint* pixels = (uint*)bits;
-            // Foreground stroke color: crisp dark ink on light taskbar, crisp white on dark taskbar.
             byte fgR = isLightTaskbar ? (byte)28 : (byte)245;
             byte fgG = isLightTaskbar ? (byte)28 : (byte)245;
             byte fgB = isLightTaskbar ? (byte)28 : (byte)245;
 
-            // Subtle Windows 11 Fluent blue accent when Keep Awake is active.
             byte acR = displayAwake ? (byte)0x00 : (byte)0x4C;
             byte acG = displayAwake ? (byte)0x78 : (byte)0xC2;
             byte acB = displayAwake ? (byte)0xD4 : (byte)0xFF;
@@ -480,7 +487,6 @@ public sealed unsafe class TrayIconService : IDisposable
                     float dx = MathF.Abs(x - cx);
                     float dy = MathF.Abs(y - cy);
 
-                    // Signed distance to a rounded square (half-size 11.5, corner radius 4.5)
                     float qx = dx - 7.0f;
                     float qy = dy - 7.0f;
                     float outerDist = MathF.Sqrt(MathF.Max(qx, 0) * MathF.Max(qx, 0) + MathF.Max(qy, 0) * MathF.Max(qy, 0))
@@ -493,14 +499,12 @@ public sealed unsafe class TrayIconService : IDisposable
                         strokeAlpha = Math.Clamp(0.8f - strokeDist, 0f, 1f);
                     }
 
-                    // Inner ring / pupil (center lens)
                     float r = MathF.Sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
                     float innerAlpha = 0f;
                     bool useAccent = false;
 
                     if (keepAwakeActive)
                     {
-                        // Solid center indicator dot when Keep Awake is active
                         float dotDist = r - 4.2f;
                         if (dotDist < 0.8f)
                         {
@@ -510,7 +514,6 @@ public sealed unsafe class TrayIconService : IDisposable
                     }
                     else
                     {
-                        // Clean hollow ring when Keep Awake is off
                         float ringDist = MathF.Abs(r - 4.2f) - 1.0f;
                         if (ringDist < 0.8f)
                         {
@@ -530,7 +533,6 @@ public sealed unsafe class TrayIconService : IDisposable
                     byte bCh = useAccent && innerAlpha >= strokeAlpha ? acB : fgB;
                     byte aByte = (byte)Math.Clamp((int)(a * 255f), 0, 255);
 
-                    // Premultiplied BGRA
                     uint pr = (uint)((rCh * aByte) / 255);
                     uint pg = (uint)((gCh * aByte) / 255);
                     uint pb = (uint)((bCh * aByte) / 255);
@@ -538,19 +540,19 @@ public sealed unsafe class TrayIconService : IDisposable
                 }
             }
 
-            var iconInfo = new NativeMethods.ICONINFO
+            var iconInfo = new HostNativeMethods.ICONINFO
             {
                 fIcon = true,
                 hbmColor = hBitmap,
                 hbmMask = hMask,
             };
 
-            return NativeMethods.CreateIconIndirect(ref iconInfo);
+            return HostNativeMethods.CreateIconIndirect(ref iconInfo);
         }
         finally
         {
-            NativeMethods.DeleteObject(hBitmap);
-            if (hMask != 0) NativeMethods.DeleteObject(hMask);
+            HostNativeMethods.DeleteObject(hBitmap);
+            if (hMask != 0) HostNativeMethods.DeleteObject(hMask);
         }
     }
 
@@ -559,29 +561,30 @@ public sealed unsafe class TrayIconService : IDisposable
         if (_disposed) return;
         _disposed = true;
 
-        _keepAwake.StateChanged -= OnKeepAwakeStateChanged;
+        if (_keepAwake is not null) _keepAwake.StateChanged -= OnKeepAwakeStateChanged;
+        if (_supervisor is not null) _supervisor.StatusChanged -= OnWorkerStatusChanged;
 
         if (_iconAdded && _hwnd != 0)
         {
-            var nid = new NativeMethods.NOTIFYICONDATAW
+            var nid = new HostNativeMethods.NOTIFYICONDATAW
             {
-                cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATAW>(),
+                cbSize = (uint)Marshal.SizeOf<HostNativeMethods.NOTIFYICONDATAW>(),
                 hWnd = _hwnd,
                 uID = TrayIconId,
             };
-            NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_DELETE, ref nid);
+            HostNativeMethods.Shell_NotifyIconW(HostNativeMethods.NIM_DELETE, ref nid);
             _iconAdded = false;
         }
 
         if (_hIcon != 0)
         {
-            NativeMethods.DestroyIcon(_hIcon);
+            HostNativeMethods.DestroyIcon(_hIcon);
             _hIcon = 0;
         }
 
         if (_hwnd != 0)
         {
-            NativeMethods.DestroyWindow(_hwnd);
+            HostNativeMethods.DestroyWindow(_hwnd);
             _hwnd = 0;
         }
     }

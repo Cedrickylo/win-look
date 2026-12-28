@@ -1,4 +1,5 @@
 using Microsoft.UI.Dispatching;
+using WinLook.Ipc;
 using WinLook.Views;
 
 namespace WinLook.Services;
@@ -24,6 +25,8 @@ public sealed class PreviewCoordinator : IDisposable
     private bool _autoPlayMedia;
     private bool _autoResizeToContent;
     private bool _disposed;
+
+    public event EventHandler<bool>? AlwaysOnTopChanged;
 
     public bool AlwaysOnTop
     {
@@ -73,6 +76,19 @@ public sealed class PreviewCoordinator : IDisposable
         }
     }
 
+    public void ApplySettings(QuickLookSettings settings)
+    {
+        _alwaysOnTop = settings.AlwaysOnTop;
+        _closeOnFocusLost = settings.CloseOnFocusLost;
+        _autoPlayMedia = settings.AutoPlayMedia;
+        _autoResizeToContent = settings.AutoResizeToContent;
+
+        _previewWindow?.SetAlwaysOnTop(settings.AlwaysOnTop);
+        _previewWindow?.SetCloseOnFocusLost(settings.CloseOnFocusLost);
+        _previewWindow?.SetAutoPlayMedia(settings.AutoPlayMedia);
+        _previewWindow?.SetAutoResizeToContent(settings.AutoResizeToContent);
+    }
+
     public void NotifySystemAppearanceChanged()
     {
         _previewWindow?.RefreshSystemAppearance();
@@ -89,6 +105,23 @@ public sealed class PreviewCoordinator : IDisposable
                 _previewWindow.ClosePreview();
             }
         }
+    }
+
+    public void SuspendPreview()
+    {
+        CancelDebounce();
+        _pendingPath = null;
+        _keyboardHook.IsEnabled = false;
+        if (_previewWindow is { IsPreviewVisible: true })
+        {
+            _previewWindow.ClosePreview();
+        }
+        _shellExplorer.ReleaseSession();
+    }
+
+    public void ResumePreview()
+    {
+        _keyboardHook.IsEnabled = true;
     }
 
     public PreviewCoordinator(
@@ -125,6 +158,8 @@ public sealed class PreviewCoordinator : IDisposable
             return;
         }
 
+        // Boost out of EcoQoS while opening/decoding for snappy Spacebar response.
+        ResourceOptimizer.SetEfficiencyMode(false);
         EnsureWindowCreated();
         _pendingPath = selectedPath;
         _previewWindow!.OpenForFile(selectedPath, fgHwnd);
@@ -141,8 +176,6 @@ public sealed class PreviewCoordinator : IDisposable
     {
         if (_disposed || _previewWindow is not { IsPreviewVisible: true }) return;
 
-        // Immediately advance selection in Explorer/Desktop while suppressing focus-lost close
-        // so navigation-induced foreground flicker never dismisses the preview.
         string? nextPath = _previewWindow.RunWithFocusLostSuppressed(() => _shellExplorer.NavigateAndGetSelection(vkCode));
         if (string.IsNullOrWhiteSpace(nextPath)) return;
 
@@ -153,7 +186,6 @@ public sealed class PreviewCoordinator : IDisposable
 
         _pendingPath = nextPath;
 
-        // Debounce heavy decode/load (~50ms) during rapid arrow-key holds, canceling prior in-flight tasks.
         CancelDebounce();
         var cts = new CancellationTokenSource();
         _debounceCts = cts;
@@ -180,7 +212,6 @@ public sealed class PreviewCoordinator : IDisposable
     {
         if (_previewWindow is not null) return;
 
-        // Lazily create PreviewWindow only on first Spacebar trigger so idle startup RAM is minimal.
         _previewWindow = new PreviewWindow(_alwaysOnTop, _closeOnFocusLost, _autoPlayMedia, _autoResizeToContent);
         _previewWindow.PreviewClosed += OnPreviewWindowClosed;
         _previewWindow.AlwaysOnTopChanged += OnPreviewAlwaysOnTopChanged;
@@ -190,14 +221,16 @@ public sealed class PreviewCoordinator : IDisposable
     {
         _alwaysOnTop = alwaysOnTop;
         _settings.SetAlwaysOnTop(alwaysOnTop);
+        AlwaysOnTopChanged?.Invoke(this, alwaysOnTop);
     }
 
     private void OnPreviewWindowClosed(object? sender, EventArgs e)
     {
         CancelDebounce();
         _pendingPath = null;
-        // Release cached Shell COM references immediately on close.
         _shellExplorer.ReleaseSession();
+        // Return to Windows 11 Efficiency Mode (EcoQoS) while idle.
+        ResourceOptimizer.SetEfficiencyMode(true);
     }
 
     private void CancelDebounce()

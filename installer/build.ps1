@@ -2,14 +2,36 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 
-if (Test-Path publish\x64) { Remove-Item publish\x64 -Recurse -Force }
-dotnet publish src\WinLook\WinLook.csproj -c Release -r win-x64 -p:Platform=x64 -o publish\x64
-if ($LASTEXITCODE) { throw "publish failed" }
+$pubDir = Join-Path $root "publish\x64"
+$stageHost = Join-Path $root "publish\_stage_host"
+$stagePreview = Join-Path $root "publish\_stage_preview"
+
+foreach ($d in @($pubDir, $stageHost, $stagePreview)) {
+    if (Test-Path $d) { Remove-Item $d -Recurse -Force }
+    New-Item -ItemType Directory -Path $d -Force | Out-Null
+}
+
+try {
+    # Publish each executable to its own staging folder so MSBuild never clobbers the other's artifacts.
+    dotnet publish src\WinLook.Host\WinLook.Host.csproj -c Release -r win-x64 -p:Platform=x64 -o $stageHost
+    if ($LASTEXITCODE) { throw "Host publish failed" }
+
+    dotnet publish src\WinLook\WinLook.csproj -c Release -r win-x64 -p:Platform=x64 -o $stagePreview
+    if ($LASTEXITCODE) { throw "Preview worker publish failed" }
+
+    # Merge into publish\x64 (Preview first, then Host).
+    Copy-Item (Join-Path $stagePreview '*') -Destination $pubDir -Recurse -Force
+    Copy-Item (Join-Path $stageHost '*') -Destination $pubDir -Recurse -Force
+}
+finally {
+    foreach ($d in @($stageHost, $stagePreview)) {
+        if (Test-Path $d) { Remove-Item $d -Recurse -Force }
+    }
+}
 
 # dotnet publish for unpackaged WinUI 3 apps omits compiled XAML (.xbf) and PRI resources.
 # Copy them from the matching build output directory so PreviewWindow loads cleanly.
 $binDir = Join-Path $root "src\WinLook\bin\x64\Release\net11.0-windows10.0.26100.0\win-x64"
-$pubDir = Join-Path $root "publish\x64"
 Get-ChildItem $binDir -Recurse -File -Include *.xbf, *.pri | ForEach-Object {
     $rel = $_.FullName.Substring($binDir.Length).TrimStart('\', '/')
     $dest = Join-Path $pubDir $rel
@@ -18,13 +40,43 @@ Get-ChildItem $binDir -Recurse -File -Include *.xbf, *.pri | ForEach-Object {
     Copy-Item $_.FullName -Destination $dest -Force
 }
 
-foreach ($required in @("WinLook.exe", "App.xbf", "WinLook.pri", "Views\PreviewWindow.xbf")) {
-    $p = Join-Path $pubDir $required
-    if (-not (Test-Path $p)) { throw "Missing required WinUI artifact in publish output: $required" }
+# Tier 1 storage pruning: remove unused locale MUI dirs (keep en-us), WebView2 binaries, and unused WinAppSDK metadata/projections.
+Get-ChildItem -Path $pubDir -Directory | Where-Object {
+    $_.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]+)+$' -and $_.Name -ne 'en-us'
+} | Remove-Item -Recurse -Force
+
+$prunePatterns = @(
+    'Microsoft.Web.WebView2.*',
+    'WebView2Loader.dll',
+    'Microsoft.Security.Authentication.OAuth.*',
+    'Microsoft.Windows.AppNotifications.*',
+    'Microsoft.Windows.PushNotifications.*',
+    'Microsoft.Windows.Storage.Pickers.*',
+    'Microsoft.Windows.Security.AccessControl.*',
+    'Microsoft.Windows.BadgeNotifications.*',
+    'Microsoft.Windows.Media.Capture.*',
+    'RestartAgent.exe',
+    '*.pdb',
+    '*.xml'
+)
+foreach ($pattern in $prunePatterns) {
+    Get-ChildItem -Path $pubDir -Filter $pattern -File -ErrorAction SilentlyContinue | Remove-Item -Force
 }
+
+foreach ($required in @("WinLook.exe", "WinLook.Preview.exe", "App.xbf", "WinLook.Preview.pri", "Views\PreviewWindow.xbf")) {
+    $p = Join-Path $pubDir $required
+    if (-not (Test-Path $p)) { throw "Missing required artifact in publish output: $required" }
+}
+
+$allFiles = Get-ChildItem -Path $pubDir -Recurse -File
+$totalMB = [math]::Round(($allFiles | Measure-Object Length -Sum).Sum / 1MB, 2)
+Write-Host "TOTAL publish\x64: $totalMB MB across $($allFiles.Count) files"
 
 $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
 if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-& $iscc installer\WinLook.iss
-if ($LASTEXITCODE) { throw "iscc failed" }
-
+if (-not (Test-Path $iscc)) {
+    Write-Host "Inno Setup compiler (ISCC.exe) not found; skipping installer packaging."
+} else {
+    & $iscc installer\WinLook.iss
+    if ($LASTEXITCODE) { throw "iscc failed" }
+}

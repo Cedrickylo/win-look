@@ -1,4 +1,5 @@
 using Microsoft.Win32;
+using WinLook.Ipc;
 
 namespace WinLook.Services;
 
@@ -8,10 +9,14 @@ namespace WinLook.Services;
 public sealed class SettingsService
 {
     private const string SettingsKeyPath = @"Software\WinLook";
+    private const string QuickPreviewEnabledValueName = "QuickPreviewEnabled";
     private const string AlwaysOnTopValueName = "AlwaysOnTop";
     private const string CloseOnFocusLostValueName = "CloseOnFocusLost";
     private const string AutoPlayMediaValueName = "AutoPlayMedia";
     private const string AutoResizeToContentValueName = "AutoResizeToContent";
+
+    public bool GetQuickPreviewEnabled() => ReadBool(QuickPreviewEnabledValueName, defaultValue: true);
+    public void SetQuickPreviewEnabled(bool enabled) => WriteBool(QuickPreviewEnabledValueName, enabled);
 
     public bool GetAlwaysOnTop() => ReadBool(AlwaysOnTopValueName, defaultValue: false);
     public void SetAlwaysOnTop(bool enabled) => WriteBool(AlwaysOnTopValueName, enabled);
@@ -24,6 +29,12 @@ public sealed class SettingsService
 
     public bool GetAutoResizeToContent() => ReadBool(AutoResizeToContentValueName, defaultValue: true);
     public void SetAutoResizeToContent(bool enabled) => WriteBool(AutoResizeToContentValueName, enabled);
+
+    public QuickLookSettings GetQuickLookSettings() => new(
+        AlwaysOnTop: GetAlwaysOnTop(),
+        CloseOnFocusLost: GetCloseOnFocusLost(),
+        AutoPlayMedia: GetAutoPlayMedia(),
+        AutoResizeToContent: GetAutoResizeToContent());
 
     private static bool ReadBool(string name, bool defaultValue)
     {

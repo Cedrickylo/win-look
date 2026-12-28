@@ -2,6 +2,7 @@
 #define AppName "WinLook"
 #define AppVersion "1.0.0"
 #define AppExe "WinLook.exe"
+#define WorkerExe "WinLook.Preview.exe"
 #define SourceDir "..\publish\x64"
 
 [Setup]
@@ -51,6 +52,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM {#WorkerExe}"; Flags: runhidden skipifdoesntexist; RunOnceId: "KillWinLookWorker"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM {#AppExe}"; Flags: runhidden skipifdoesntexist; RunOnceId: "KillWinLook"
 
 [Code]
@@ -61,7 +63,8 @@ begin
   { Try a graceful close first so WinLook removes its tray icon and releases hooks cleanly }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(250);
-  { Force-terminate WinLook and any remaining child/background processes (e.g. older builds) }
+  { Force-terminate worker and host processes if still alive }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#WorkerExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(250);
 end;

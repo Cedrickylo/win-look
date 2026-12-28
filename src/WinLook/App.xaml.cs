@@ -1,61 +1,74 @@
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using WinLook.Ipc;
+using WinLook.Logging;
 using WinLook.Services;
 
 namespace WinLook;
 
 public partial class App : Application
 {
-    private KeepAwakeService? _keepAwake;
-    private StartupService? _startup;
+    private DispatcherQueue? _dispatcher;
     private SettingsService? _settings;
     private ShellExplorerService? _shellExplorer;
     private KeyboardHookService? _keyboardHook;
     private PreviewCoordinator? _coordinator;
-    private TrayIconService? _trayIcon;
+    private HostIpcClient? _ipcClient;
     private bool _exiting;
 
     public App()
     {
         InitializeComponent();
         UnhandledException += OnUnhandledException;
-        AppDomain.CurrentDomain.UnhandledException += (_, e) => LogCrash("AppDomain", e.ExceptionObject as Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => CrashLogger.Log("Preview.AppDomain", e.ExceptionObject as Exception);
         TaskScheduler.UnobservedTaskException += (_, e) =>
         {
-            LogCrash("TaskScheduler", e.Exception);
+            CrashLogger.Log("Preview.TaskScheduler", e.Exception);
             e.SetObserved();
         };
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        var dispatcher = DispatcherQueue.GetForCurrentThread();
+        _dispatcher = DispatcherQueue.GetForCurrentThread();
 
-        _keepAwake = new KeepAwakeService(dispatcher);
-        _startup = new StartupService();
         _settings = new SettingsService();
         _shellExplorer = new ShellExplorerService();
-        _keyboardHook = new KeyboardHookService(dispatcher);
-        _coordinator = new PreviewCoordinator(dispatcher, _keyboardHook, _shellExplorer, _settings);
+        _keyboardHook = new KeyboardHookService(_dispatcher);
+        _coordinator = new PreviewCoordinator(_dispatcher, _keyboardHook, _shellExplorer, _settings);
 
-        _trayIcon = new TrayIconService(
-            keepAwake: _keepAwake,
-            startup: _startup,
-            getQuickPreviewEnabled: () => _coordinator.IsEnabled,
-            setQuickPreviewEnabled: enabled => _coordinator.IsEnabled = enabled,
-            getAlwaysOnTop: () => _coordinator.AlwaysOnTop,
-            setAlwaysOnTop: enabled => _coordinator.AlwaysOnTop = enabled,
-            getCloseOnFocusLost: () => _coordinator.CloseOnFocusLost,
-            setCloseOnFocusLost: enabled => _coordinator.CloseOnFocusLost = enabled,
-            getAutoPlayMedia: () => _coordinator.AutoPlayMedia,
-            setAutoPlayMedia: enabled => _coordinator.AutoPlayMedia = enabled,
-            getAutoResizeToContent: () => _coordinator.AutoResizeToContent,
-            setAutoResizeToContent: enabled => _coordinator.AutoResizeToContent = enabled,
-            onExitRequested: RequestExit);
+        _ipcClient = new HostIpcClient();
+        _ipcClient.SettingsReceived += (_, settings) =>
+            _dispatcher.TryEnqueue(() => _coordinator?.ApplySettings(settings));
 
-        _trayIcon.SystemAppearanceChanged += (_, _) => _coordinator?.NotifySystemAppearanceChanged();
+        _ipcClient.SuspendRequested += (_, _) =>
+            _dispatcher.TryEnqueue(() =>
+            {
+                _coordinator?.SuspendPreview();
+                ResourceOptimizer.SetEfficiencyMode(true);
+                ResourceOptimizer.TrimMemoryToIdleBaseline();
+                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.Suspended));
+            });
 
-        // Start in Windows 11 Efficiency Mode (EcoQoS) so idle & Keep Awake draw minimal CPU/battery.
+        _ipcClient.ResumeRequested += (_, _) =>
+            _dispatcher.TryEnqueue(() =>
+            {
+                _coordinator?.ResumePreview();
+                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.Resumed));
+            });
+
+        _ipcClient.AppearanceChanged += (_, _) =>
+            _dispatcher.TryEnqueue(() => _coordinator?.NotifySystemAppearanceChanged());
+
+        _ipcClient.ShutdownRequested += (_, _) =>
+            _dispatcher.TryEnqueue(RequestExit);
+
+        _coordinator.AlwaysOnTopChanged += (_, alwaysOnTop) =>
+            _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.AlwaysOnTopChanged, alwaysOnTop));
+
+        _ipcClient.Start();
+
+        // Start in Windows 11 Efficiency Mode (EcoQoS) so idle worker draws minimal CPU/battery.
         ResourceOptimizer.SetEfficiencyMode(true);
         _ = Task.Delay(1500).ContinueWith(_ => ResourceOptimizer.TrimMemoryToIdleBaseline(), TaskScheduler.Default);
     }
@@ -65,35 +78,18 @@ public partial class App : Application
         if (_exiting) return;
         _exiting = true;
 
-        _trayIcon?.Dispose();
+        _ipcClient?.Dispose();
         _coordinator?.Dispose();
         _keyboardHook?.Dispose();
         _shellExplorer?.Dispose();
-        _keepAwake?.Dispose();
 
         Exit();
     }
 
     private void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
     {
-        LogCrash("XamlUnhandled", e.Exception);
-        // Keep tray utility resilient against malformed files or transient shell COM errors.
+        CrashLogger.Log("Preview.XamlUnhandled", e.Exception);
+        // Keep Quick Preview resilient against malformed files or transient shell COM errors.
         e.Handled = true;
-    }
-
-    private static void LogCrash(string source, Exception? ex)
-    {
-        if (ex is null) return;
-        try
-        {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinLook");
-            Directory.CreateDirectory(dir);
-            string path = Path.Combine(dir, "crash.log");
-            File.AppendAllText(path, $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}] {source}: {ex}\n\n");
-        }
-        catch
-        {
-            // Never throw from crash logger.
-        }
     }
 }

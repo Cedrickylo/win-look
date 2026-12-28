@@ -3,6 +3,14 @@
     <Platform Name="x64" />
     <Platform Name="ARM64" />
   </Configurations>
+  <Project Path="src/WinLook.Shared/WinLook.Shared.csproj">
+    <Platform Solution="*|ARM64" Project="ARM64" />
+    <Platform Solution="*|x64" Project="x64" />
+  </Project>
+  <Project Path="src/WinLook.Host/WinLook.Host.csproj">
+    <Platform Solution="*|ARM64" Project="ARM64" />
+    <Platform Solution="*|x64" Project="x64" />
+  </Project>
   <Project Path="src/WinLook/WinLook.csproj">
     <Platform Solution="*|ARM64" Project="ARM64" />
     <Platform Solution="*|x64" Project="x64" />

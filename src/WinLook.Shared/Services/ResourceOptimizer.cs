@@ -1,5 +1,4 @@
 using System.Runtime;
-using System.Runtime.InteropServices;
 using WinLook.Interop;
 
 namespace WinLook.Services;
@@ -8,7 +7,7 @@ namespace WinLook.Services;
 /// Manages Windows 11 EcoQoS (Efficiency Mode), process priority, and on-demand memory trimming
 /// so WinLook consumes minimal CPU, GPU, RAM, and battery while idle or running Keep Awake.
 /// </summary>
-internal static unsafe class ResourceOptimizer
+public static unsafe class ResourceOptimizer
 {
     private static bool s_isEfficiencyMode;
 
@@ -22,24 +21,24 @@ internal static unsafe class ResourceOptimizer
         if (s_isEfficiencyMode == enable) return;
         s_isEfficiencyMode = enable;
 
-        nint hProcess = NativeMethods.GetCurrentProcess();
+        nint hProcess = SharedNativeMethods.GetCurrentProcess();
 
-        var throttling = new NativeMethods.PROCESS_POWER_THROTTLING_STATE
+        var throttling = new SharedNativeMethods.PROCESS_POWER_THROTTLING_STATE
         {
-            Version = NativeMethods.PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask = NativeMethods.PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask = enable ? NativeMethods.PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0u,
+            Version = SharedNativeMethods.PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask = SharedNativeMethods.PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask = enable ? SharedNativeMethods.PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0u,
         };
 
-        NativeMethods.SetProcessInformation(
+        SharedNativeMethods.SetProcessInformation(
             hProcess,
-            NativeMethods.ProcessPowerThrottling,
+            SharedNativeMethods.ProcessPowerThrottling,
             &throttling,
-            sizeof(NativeMethods.PROCESS_POWER_THROTTLING_STATE));
+            sizeof(SharedNativeMethods.PROCESS_POWER_THROTTLING_STATE));
 
-        NativeMethods.SetPriorityClass(
+        SharedNativeMethods.SetPriorityClass(
             hProcess,
-            enable ? NativeMethods.BELOW_NORMAL_PRIORITY_CLASS : NativeMethods.NORMAL_PRIORITY_CLASS);
+            enable ? SharedNativeMethods.BELOW_NORMAL_PRIORITY_CLASS : SharedNativeMethods.NORMAL_PRIORITY_CLASS);
     }
 
     /// <summary>
@@ -63,8 +62,8 @@ internal static unsafe class ResourceOptimizer
         try
         {
             // Passing -1, -1 instructs Windows to trim unused pages from the working set.
-            NativeMethods.SetProcessWorkingSetSizeEx(
-                NativeMethods.GetCurrentProcess(),
+            SharedNativeMethods.SetProcessWorkingSetSizeEx(
+                SharedNativeMethods.GetCurrentProcess(),
                 new nint(-1),
                 new nint(-1),
                 0);

@@ -1,46 +1,18 @@
 using Microsoft.Win32;
-using Windows.ApplicationModel;
 
-namespace WinLook.Services;
+namespace WinLook.Host.Services;
 
 /// <summary>
-/// Manages Run on Startup via HKCU\Software\Microsoft\Windows\CurrentVersion\Run,
-/// or via packaged StartupTask when running with MSIX package identity.
+/// Manages Run on Startup via HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
+/// Pure registry implementation with zero WinRT dependency.
 /// </summary>
 public sealed class StartupService
 {
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AppValueName = "WinLook";
-    private const string PackagedTaskId = "WinLookStartup";
-
-    private static bool HasPackageIdentity()
-    {
-        try
-        {
-            _ = Package.Current.Id;
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
 
     public bool IsEnabled()
     {
-        if (HasPackageIdentity())
-        {
-            try
-            {
-                var task = StartupTask.GetAsync(PackagedTaskId).AsTask().GetAwaiter().GetResult();
-                return task.State is StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
@@ -61,26 +33,6 @@ public sealed class StartupService
 
     public bool SetEnabled(bool enabled)
     {
-        if (HasPackageIdentity())
-        {
-            try
-            {
-                var task = StartupTask.GetAsync(PackagedTaskId).AsTask().GetAwaiter().GetResult();
-                if (enabled)
-                {
-                    var result = task.RequestEnableAsync().AsTask().GetAwaiter().GetResult();
-                    return result is StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy;
-                }
-
-                task.Disable();
-                return false;
-            }
-            catch
-            {
-                return IsEnabled();
-            }
-        }
-
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true)
