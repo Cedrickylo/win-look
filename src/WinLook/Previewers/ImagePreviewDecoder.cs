@@ -124,6 +124,8 @@ public static class ImagePreviewDecoder
             DecoderName: "WIC");
     }
 
+    private static int s_magickLimitsConfigured;
+
     private static ImageDecodeResult DecodeWithMagick(
         string filePath,
         int maxPixelWidth,
@@ -131,6 +133,13 @@ public static class ImagePreviewDecoder
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+
+        // Cap Magick.NET memory & CPU threads strictly once on first lazy fallback load.
+        if (Interlocked.Exchange(ref s_magickLimitsConfigured, 1) == 0)
+        {
+            ResourceLimits.Memory = 128UL * 1024 * 1024;
+            ResourceLimits.Thread = (ulong)Math.Max(1, Environment.ProcessorCount / 2);
+        }
 
         // MagickImage is instantiated strictly on demand and disposed immediately when leaving this method.
         var settings = new MagickReadSettings

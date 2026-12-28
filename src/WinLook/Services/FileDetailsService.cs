@@ -36,7 +36,9 @@ public static class FileDetailsService
 
     private static readonly HashSet<string> OfficeExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt"
+        ".docx", ".doc", ".docm",
+        ".xlsx", ".xls", ".xlsm", ".xlsb",
+        ".pptx", ".ppt", ".pptm", ".ppsx"
     };
 
     private static readonly HashSet<string> ArchiveExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -94,14 +96,14 @@ public static class FileDetailsService
             int itemCount = 0;
             try
             {
-                itemCount = Directory.EnumerateFileSystemEntries(path).Take(10_001).Count();
+                itemCount = Directory.EnumerateFileSystemEntries(path).Take(1_001).Count();
             }
             catch
             {
                 // Access denied or transient error.
             }
 
-            string countLabel = itemCount > 10_000 ? "10,000+ items" : $"{itemCount:N0} {(itemCount == 1 ? "item" : "items")}";
+            string countLabel = itemCount > 1_000 ? "1,000+ items" : $"{itemCount:N0} {(itemCount == 1 ? "item" : "items")}";
             return new FileDetailsInfo(
                 FilePath: path,
                 FileName: string.IsNullOrEmpty(di.Name) ? path : di.Name,

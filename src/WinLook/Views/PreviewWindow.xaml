@@ -402,11 +402,10 @@
                                 FontWeight="SemiBold"
                                 TextWrapping="Wrap" />
 
-                            <Image
-                                x:Name="SlideHeroImage"
+                            <StackPanel
+                                x:Name="SlideImagesPanel"
                                 Grid.Row="1"
-                                MaxHeight="340"
-                                Stretch="Uniform"
+                                Spacing="10"
                                 HorizontalAlignment="Center"
                                 Visibility="Collapsed" />
 
@@ -454,7 +453,50 @@
                 </Border>
             </Grid>
 
-            <!-- 6c. Office Document Fallback Panel (OpenXML text/metadata) -->
+            <!-- 6c. Spreadsheet Grid Panel (clean table fallback for .xlsx/.xlsm) -->
+            <Grid x:Name="SpreadsheetPanel" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <Border
+                    x:Name="SpreadsheetNoticeBanner"
+                    Grid.Row="0"
+                    Visibility="Collapsed"
+                    Padding="12,6"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,0,0,1"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <TextBlock
+                        x:Name="SpreadsheetNoticeText"
+                        FontSize="11.5"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        TextTrimming="CharacterEllipsis" />
+                </Border>
+
+                <ScrollViewer
+                    Grid.Row="1"
+                    Padding="12"
+                    HorizontalScrollBarVisibility="Auto"
+                    VerticalScrollBarVisibility="Auto">
+                    <Grid x:Name="SpreadsheetGridHost" />
+                </ScrollViewer>
+
+                <Border
+                    Grid.Row="2"
+                    Padding="10,6"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,1,0,0"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                        <StackPanel x:Name="SheetTabsPanel" Orientation="Horizontal" Spacing="6" />
+                    </ScrollViewer>
+                </Border>
+            </Grid>
+
+            <!-- 6d. Office Document Fallback Panel (OpenXML text/metadata) -->
             <Grid x:Name="OfficePanel" Visibility="Collapsed">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />

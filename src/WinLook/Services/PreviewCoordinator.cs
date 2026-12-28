@@ -60,6 +60,11 @@ public sealed class PreviewCoordinator : IDisposable
         }
     }
 
+    public void NotifySystemAppearanceChanged()
+    {
+        _previewWindow?.RefreshSystemAppearance();
+    }
+
     public bool IsEnabled
     {
         get => _keyboardHook.IsEnabled;

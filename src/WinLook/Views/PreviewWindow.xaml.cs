@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.Win32;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.Media.Core;
@@ -48,11 +49,16 @@ public sealed partial class PreviewWindow : Window
     private MediaPlayerElement? _activeMediaElement;
     private CancellationTokenSource? _loadCts;
     private CancellationTokenSource? _auxCts;
+    private CancellationTokenSource? _idleTrimCts;
 
     private string? _currentFilePath;
     private FileDetailsInfo? _currentDetails;
     private IReadOnlyList<PptSlideInfo>? _currentSlides;
     private int _currentSlideIndex;
+    private IReadOnlyList<SpreadsheetSheetData>? _currentSheets;
+    private int _currentSheetIndex;
+    private double _currentDpiScale = 1.0;
+    private bool _xamlRootHooked;
     private bool _isVisible;
     private bool _isPinned;
     private bool _closeOnFocusLost;
@@ -101,8 +107,74 @@ public sealed partial class PreviewWindow : Window
         Activated += OnWindowActivated;
 
         // Keep window hidden at startup until triggered by Spacebar.
+        RootGrid.Loaded += OnRootGridLoaded;
         _appWindow.Resize(new SizeInt32(DefaultWindowWidth, DefaultWindowHeight));
         _appWindow.Hide();
+    }
+
+    private void OnRootGridLoaded(object sender, RoutedEventArgs e)
+    {
+        if (_xamlRootHooked || RootGrid.XamlRoot is null) return;
+        _xamlRootHooked = true;
+        _currentDpiScale = RootGrid.XamlRoot.RasterizationScale;
+        RootGrid.XamlRoot.Changed += OnXamlRootChanged;
+    }
+
+    private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args)
+    {
+        double newScale = sender.RasterizationScale;
+        if (newScale <= 0 || Math.Abs(newScale - _currentDpiScale) < 0.001)
+        {
+            return;
+        }
+
+        double ratio = newScale / Math.Max(0.5, _currentDpiScale);
+        _currentDpiScale = newScale;
+
+        if (_isVisible)
+        {
+            // Scale window proportionally to the new device DPI scale, clamped to the current monitor's work area.
+            nint hMon = NativeMethods.MonitorFromWindow(_hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
+            var mi = new NativeMethods.MONITORINFO { cbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+            if (NativeMethods.GetMonitorInfoW(hMon, ref mi))
+            {
+                var work = mi.rcWork;
+                int minW = (int)Math.Round(640 * newScale);
+                int minH = (int)Math.Round(460 * newScale);
+                int maxW = Math.Max(minW, (int)(work.Width * 0.92));
+                int maxH = Math.Max(minH, (int)(work.Height * 0.90));
+
+                int scaledW = Math.Clamp((int)Math.Round(_appWindow.Size.Width * ratio), minW, maxW);
+                int scaledH = Math.Clamp((int)Math.Round(_appWindow.Size.Height * ratio), minH, maxH);
+
+                int x = Math.Clamp(_appWindow.Position.X, work.Left, Math.Max(work.Left, work.Right - scaledW));
+                int y = Math.Clamp(_appWindow.Position.Y, work.Top, Math.Max(work.Top, work.Bottom - scaledH));
+                _appWindow.MoveAndResize(new RectInt32(x, y, scaledW, scaledH));
+            }
+
+            if (_shellPreviewHost is { IsActive: true })
+            {
+                _shellPreviewHost.UpdateBounds(GetViewportScreenRect(), _isPinned);
+            }
+        }
+    }
+
+    private double GetEffectiveDpiScale(nint hMonitor = 0)
+    {
+        if (hMonitor != 0
+            && NativeMethods.GetDpiForMonitor(hMonitor, NativeMethods.MDT_EFFECTIVE_DPI, out uint monDpiX, out _) == 0
+            && monDpiX >= 96)
+        {
+            return monDpiX / 96.0;
+        }
+
+        if (RootGrid.XamlRoot is { RasterizationScale: > 0 } root)
+        {
+            return root.RasterizationScale;
+        }
+
+        uint winDpi = NativeMethods.GetDpiForWindow(_hwnd);
+        return winDpi >= 96 ? winDpi / 96.0 : 1.0;
     }
 
     public void SetCloseOnFocusLost(bool enabled)
@@ -242,26 +314,76 @@ public sealed partial class PreviewWindow : Window
         NativeMethods.DwmSetWindowAttribute(_hwnd, NativeMethods.DWMWA_BORDER_COLOR, &defaultBorder, sizeof(uint));
     }
 
+    public void RefreshSystemAppearance()
+    {
+        DispatcherQueue.TryEnqueue(ApplySystemVisualSettings);
+    }
+
     private void OnUiSettingsChanged(UISettings sender, object args)
     {
         DispatcherQueue.TryEnqueue(ApplySystemVisualSettings);
     }
 
+    private bool ReadWindowsIsDarkAppMode()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", writable: false);
+            if (key?.GetValue("AppsUseLightTheme") is int appsUseLight)
+            {
+                return appsUseLight == 0;
+            }
+        }
+        catch
+        {
+            // Fall back to UISettings below.
+        }
+
+        Color bg = _uiSettings.GetColorValue(UIColorType.Background);
+        return bg.R < 128;
+    }
+
+    private bool ReadWindowsTransparencyEnabled()
+    {
+        bool regTransparency = true;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", writable: false);
+            if (key?.GetValue("EnableTransparency") is int enableTransparency)
+            {
+                regTransparency = enableTransparency != 0;
+            }
+        }
+        catch
+        {
+            // Fall back to UISettings only.
+        }
+
+        return regTransparency && _uiSettings.AdvancedEffectsEnabled;
+    }
+
     private unsafe void ApplySystemVisualSettings()
     {
-        // Automatic Light / Dark theme sync
-        Color bg = _uiSettings.GetColorValue(UIColorType.Background);
-        bool isDark = bg.R < 128;
+        // Match Windows current App Light/Dark mode accurately (even when Custom mode sets System != App).
+        bool isDark = ReadWindowsIsDarkAppMode();
         _isDarkTheme = isDark;
         RootGrid.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
 
         int darkAttr = isDark ? 1 : 0;
         NativeMethods.DwmSetWindowAttribute(_hwnd, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, &darkAttr, sizeof(int));
 
-        // Respect Windows "Transparency effects" setting
-        if (_uiSettings.AdvancedEffectsEnabled && MicaController.IsSupported())
+        if (_shellPreviewHost is { IsActive: true, HostHwnd: not 0 } host)
         {
-            if (SystemBackdrop is not MicaBackdrop)
+            NativeMethods.DwmSetWindowAttribute(host.HostHwnd, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, &darkAttr, sizeof(int));
+        }
+
+        // Respect Windows "Transparency effects" setting (both Personalize\EnableTransparency and UISettings.AdvancedEffectsEnabled).
+        bool transparencyOn = ReadWindowsTransparencyEnabled();
+
+        if (transparencyOn && MicaController.IsSupported())
+        {
+            // Only hold live Mica GPU backdrop while visible (keeps idle VRAM at zero when hidden).
+            if (_isVisible && SystemBackdrop is not MicaBackdrop)
             {
                 SystemBackdrop = new MicaBackdrop { Kind = MicaKind.BaseAlt };
             }
@@ -270,7 +392,7 @@ public sealed partial class PreviewWindow : Window
         else
         {
             SystemBackdrop = null;
-            // Exact Windows 11 SolidBackgroundFillColorBase surface fallback (#202020 dark / #F3F3F3 light).
+            // Exact Windows 11 SolidBackgroundFillColorBase surface when Transparency effects are disabled.
             RootGrid.Background = new SolidColorBrush(isDark
                 ? Color.FromArgb(255, 32, 32, 32)
                 : Color.FromArgb(255, 243, 243, 243));
@@ -279,15 +401,19 @@ public sealed partial class PreviewWindow : Window
 
     public void OpenForFile(string filePath, nint anchorExplorerHwnd)
     {
+        CancelPendingIdleTrim();
+        // Temporarily lift EcoQoS while preview is active so image/PDF decoding and animations stay instant.
+        ResourceOptimizer.SetEfficiencyMode(false);
+
         bool wasVisible = _isVisible;
         _isClosing = false;
 
         if (!wasVisible)
         {
-            ApplySystemVisualSettings();
             CenterOnTargetMonitor(anchorExplorerHwnd);
             PrepareOpenAnimationState();
             _isVisible = true;
+            ApplySystemVisualSettings();
             _appWindow.Show();
             SetAlwaysOnTop(_isPinned, raiseEvent: false);
             NativeMethods.SetForegroundWindow(_hwnd);
@@ -327,12 +453,17 @@ public sealed partial class PreviewWindow : Window
     {
         _allowRealClose = true;
         _isClosing = true;
+        CancelPendingIdleTrim();
         UpdateForegroundWinEventHook();
         CancelAllPendingLoads();
         ReleaseAllPreviewResources();
         _uiSettings.ColorValuesChanged -= OnUiSettingsChanged;
         _uiSettings.AdvancedEffectsEnabledChanged -= OnUiSettingsChanged;
         _appWindow.Changed -= OnAppWindowChanged;
+        if (_xamlRootHooked && RootGrid.XamlRoot is not null)
+        {
+            RootGrid.XamlRoot.Changed -= OnXamlRootChanged;
+        }
         Close();
     }
 
@@ -390,9 +521,23 @@ public sealed partial class PreviewWindow : Window
             return;
         }
 
+        double scale = GetEffectiveDpiScale(hMonitor);
+        _currentDpiScale = scale;
+
         var work = mi.rcWork;
-        int targetW = Math.Clamp((int)(work.Width * 0.62), 680, 1280);
-        int targetH = Math.Clamp((int)(work.Height * 0.72), 480, 860);
+
+        // Compute DPI-aware bounds in physical pixels (640..1280 DIP wide, 460..860 DIP tall)
+        // scaled naturally to the monitor's device scaling and work area.
+        int minW = (int)Math.Round(640 * scale);
+        int maxW = (int)Math.Round(1280 * scale);
+        int minH = (int)Math.Round(460 * scale);
+        int maxH = (int)Math.Round(860 * scale);
+
+        int fitMaxW = Math.Max(320, (int)(work.Width * 0.92));
+        int fitMaxH = Math.Max(240, (int)(work.Height * 0.90));
+
+        int targetW = Math.Min(fitMaxW, Math.Clamp((int)(work.Width * 0.65), Math.Min(minW, fitMaxW), maxW));
+        int targetH = Math.Min(fitMaxH, Math.Clamp((int)(work.Height * 0.75), Math.Min(minH, fitMaxH), maxH));
 
         int x = work.Left + (work.Width - targetW) / 2;
         int y = work.Top + (work.Height - targetH) / 2;
@@ -482,8 +627,48 @@ public sealed partial class PreviewWindow : Window
         _rootVisual.Opacity = 1f;
         _rootVisual.Scale = Vector3.One;
 
+        // Release GPU Mica backdrop surfaces while hidden so idle VRAM/GPU usage drops to zero.
+        SystemBackdrop = null;
         ReleaseAllPreviewResources();
+
+        // Return to Windows 11 Efficiency Mode (EcoQoS) and schedule one-shot RAM trim.
+        ResourceOptimizer.SetEfficiencyMode(true);
+        ScheduleIdleMemoryTrim();
+
         PreviewClosed?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void ScheduleIdleMemoryTrim()
+    {
+        CancelPendingIdleTrim();
+        var cts = new CancellationTokenSource();
+        _idleTrimCts = cts;
+        var ct = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(500, ct).ConfigureAwait(false);
+                if (!ct.IsCancellationRequested)
+                {
+                    ResourceOptimizer.TrimMemoryToIdleBaseline();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }, ct);
+    }
+
+    private void CancelPendingIdleTrim()
+    {
+        var cts = Interlocked.Exchange(ref _idleTrimCts, null);
+        if (cts is not null)
+        {
+            cts.Cancel();
+            cts.Dispose();
+        }
     }
 
     // ---- File Loading & Hot-Swapping ----
@@ -606,15 +791,18 @@ public sealed partial class PreviewWindow : Window
 
     private (int PixelWidth, int PixelHeight) GetViewportPixelBounds()
     {
-        uint dpi = NativeMethods.GetDpiForWindow(_hwnd);
-        double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+        double scale = GetEffectiveDpiScale();
 
-        double dipW = ViewportHost.ActualWidth > 100 ? ViewportHost.ActualWidth - 24 : _appWindow.Size.Width - 24;
-        double dipH = ViewportHost.ActualHeight > 100 ? ViewportHost.ActualHeight - 24 : _appWindow.Size.Height - 96;
+        // Compute exact physical viewport pixels so 1080p stays lean while HiDPI (150%/200%/4K) stays sharp.
+        int pxW = ViewportHost.ActualWidth > 100
+            ? (int)Math.Ceiling((ViewportHost.ActualWidth - 24) * scale)
+            : Math.Max(320, _appWindow.ClientSize.Width - (int)Math.Round(24 * scale));
 
-        int pxW = Math.Clamp((int)Math.Ceiling(dipW * scale), 320, 2560);
-        int pxH = Math.Clamp((int)Math.Ceiling(dipH * scale), 240, 1600);
-        return (pxW, pxH);
+        int pxH = ViewportHost.ActualHeight > 100
+            ? (int)Math.Ceiling((ViewportHost.ActualHeight - 24) * scale)
+            : Math.Max(240, _appWindow.ClientSize.Height - (int)Math.Round(96 * scale));
+
+        return (Math.Clamp(pxW, 320, 2560), Math.Clamp(pxH, 240, 1600));
     }
 
     private async Task LoadSvgAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
@@ -852,7 +1040,7 @@ public sealed partial class PreviewWindow : Window
             await Task.Yield();
             ct.ThrowIfCancellationRequested();
 
-            if (TryActivateShellPreviewHandler(filePath))
+            if (await TryActivateShellPreviewHandlerAsync(filePath, ct))
             {
                 UpdateDetailsStrip(details, "Native Office Preview");
                 return;
@@ -860,21 +1048,23 @@ public sealed partial class PreviewWindow : Window
         }
 
         // 2. OpenXML fallback (when Office isn't installed or Protected View / Mark-of-the-Web blocks Shell preview).
-        if (ext is ".docx" or ".xlsx" or ".pptx")
+        if (ext is ".docx" or ".docm" or ".xlsx" or ".xlsm" or ".pptx" or ".pptm" or ".ppsx")
         {
             var data = await OfficePreviewLoader.LoadAsync(filePath, ct);
             ct.ThrowIfCancellationRequested();
 
-            // Visual Slide Deck viewer for PowerPoint (.pptx)
-            if (ext == ".pptx" && data.Slides is { Count: > 0 } slides)
+            bool blockedByMotw = shellHandlerAttempted && ShellPreviewHandlerHost.HasMarkOfTheWeb(filePath);
+
+            // Visual Slide Deck viewer for PowerPoint (.pptx/.pptm/.ppsx)
+            if (ext is ".pptx" or ".pptm" or ".ppsx" && data.Slides is { Count: > 0 } slides)
             {
                 _currentSlides = slides;
                 _currentSlideIndex = 0;
                 ShowOnlyPanel(SlideDeckPanel);
 
-                if (shellHandlerAttempted)
+                if (blockedByMotw)
                 {
-                    SlideNoticeText.Text = "Windows Protected View blocked the native PowerPoint previewer (downloaded file). Showing visual slide preview — unblock in file Properties for full PowerPoint rendering.";
+                    SlideNoticeText.Text = "Windows Protected View blocked Microsoft PowerPoint preview (downloaded file). Showing slide preview — unblock in Properties for full PowerPoint rendering.";
                     SlideNoticeBanner.Visibility = Visibility.Visible;
                 }
                 else
@@ -883,6 +1073,27 @@ public sealed partial class PreviewWindow : Window
                 }
 
                 await RenderCurrentSlideAsync(filePath, details, ct);
+                return;
+            }
+
+            // Spreadsheet table viewer for Excel (.xlsx/.xlsm)
+            if (ext is ".xlsx" or ".xlsm" && data.Sheets is { Count: > 0 } sheets)
+            {
+                _currentSheets = sheets;
+                _currentSheetIndex = 0;
+                ShowOnlyPanel(SpreadsheetPanel);
+
+                if (blockedByMotw)
+                {
+                    SpreadsheetNoticeText.Text = "Windows Protected View blocked Microsoft Excel preview (downloaded file). Showing spreadsheet table — unblock in Properties for full Excel rendering.";
+                    SpreadsheetNoticeBanner.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    SpreadsheetNoticeBanner.Visibility = Visibility.Collapsed;
+                }
+
+                RenderSpreadsheetTabsAndGrid(details);
                 return;
             }
 
@@ -906,6 +1117,113 @@ public sealed partial class PreviewWindow : Window
         }
 
         await LoadSummaryAsync(filePath, details, ct);
+    }
+
+    private void RenderSpreadsheetTabsAndGrid(FileDetailsInfo details)
+    {
+        if (_currentSheets is null || _currentSheets.Count == 0) return;
+
+        SheetTabsPanel.Children.Clear();
+        for (int i = 0; i < _currentSheets.Count; i++)
+        {
+            int idx = i;
+            var btn = new Button
+            {
+                Content = _currentSheets[i].Name,
+                FontSize = 12,
+                Padding = new Thickness(10, 4, 10, 4),
+                CornerRadius = new CornerRadius(4),
+                BorderThickness = new Thickness(i == _currentSheetIndex ? 1 : 0),
+            };
+            btn.Click += (_, _) =>
+            {
+                _currentSheetIndex = idx;
+                RenderSpreadsheetTabsAndGrid(details);
+            };
+            SheetTabsPanel.Children.Add(btn);
+        }
+
+        var sheet = _currentSheets[Math.Clamp(_currentSheetIndex, 0, _currentSheets.Count - 1)];
+        SpreadsheetGridHost.Children.Clear();
+        SpreadsheetGridHost.RowDefinitions.Clear();
+        SpreadsheetGridHost.ColumnDefinitions.Clear();
+
+        // Column 0 = row number header; Columns 1..ColumnCount = spreadsheet columns A..Z
+        SpreadsheetGridHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
+        for (int c = 0; c < sheet.ColumnCount; c++)
+        {
+            SpreadsheetGridHost.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, MinWidth = 96, MaxWidth = 280 });
+        }
+
+        // Row 0 = column letter headers
+        SpreadsheetGridHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        var borderBrush = Application.Current.Resources.TryGetValue("DividerStrokeColorDefaultBrush", out object? bObj) && bObj is Brush bb
+            ? bb
+            : new SolidColorBrush(Colors.Gray);
+        var headerBg = Application.Current.Resources.TryGetValue("CardBackgroundFillColorDefaultBrush", out object? hObj) && hObj is Brush hb
+            ? hb
+            : new SolidColorBrush(Colors.Transparent);
+
+        AddSpreadsheetCell(0, 0, string.Empty, isHeader: true, borderBrush, headerBg);
+        for (int c = 0; c < sheet.ColumnCount; c++)
+        {
+            AddSpreadsheetCell(0, c + 1, GetExcelColumnLabel(c), isHeader: true, borderBrush, headerBg);
+        }
+
+        for (int r = 0; r < sheet.Rows.Count; r++)
+        {
+            SpreadsheetGridHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            AddSpreadsheetCell(r + 1, 0, (r + 1).ToString(), isHeader: true, borderBrush, headerBg);
+
+            var rowArr = sheet.Rows[r];
+            for (int c = 0; c < sheet.ColumnCount && c < rowArr.Length; c++)
+            {
+                AddSpreadsheetCell(r + 1, c + 1, rowArr[c], isHeader: false, borderBrush, null);
+            }
+        }
+
+        string rowLabel = sheet.IsTruncated ? $"{sheet.TotalRowsParsed}+ rows" : $"{sheet.TotalRowsParsed} rows";
+        UpdateDetailsStrip(details, $"{_currentSheets.Count} {(_currentSheets.Count == 1 ? "sheet" : "sheets")} · {sheet.Name} ({rowLabel})");
+    }
+
+    private void AddSpreadsheetCell(int row, int col, string text, bool isHeader, Brush borderBrush, Brush? background)
+    {
+        var tb = new TextBlock
+        {
+            Text = text,
+            FontSize = 12,
+            FontWeight = isHeader ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = isHeader ? HorizontalAlignment.Center : HorizontalAlignment.Left,
+        };
+
+        var cell = new Border
+        {
+            BorderBrush = borderBrush,
+            BorderThickness = new Thickness(0, 0, 1, 1),
+            Padding = new Thickness(8, 4, 8, 4),
+            Background = background,
+            Child = tb,
+        };
+
+        Grid.SetRow(cell, row);
+        Grid.SetColumn(cell, col);
+        SpreadsheetGridHost.Children.Add(cell);
+    }
+
+    private static string GetExcelColumnLabel(int zeroBasedCol)
+    {
+        string label = string.Empty;
+        int n = zeroBasedCol + 1;
+        while (n > 0)
+        {
+            int rem = (n - 1) % 26;
+            label = (char)('A' + rem) + label;
+            n = (n - 1) / 26;
+        }
+        return label;
     }
 
     private async Task RenderCurrentSlideAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
@@ -953,35 +1271,54 @@ public sealed partial class PreviewWindow : Window
             SlideBodyText.ClearValue(TextBlock.ForegroundProperty);
         }
 
-        // Lazily decode only the primary embedded image for the current slide, capped to viewport bounds.
-        SlideHeroImage.Source = null;
-        SlideHeroImage.Visibility = Visibility.Collapsed;
+        // Lazily decode up to 4 embedded images for the current slide, capped to viewport bounds.
+        SlideImagesPanel.Children.Clear();
+        SlideImagesPanel.Visibility = Visibility.Collapsed;
 
         if (slide.MediaEntryPaths.Count > 0)
         {
-            try
-            {
-                var (maxW, maxH) = GetViewportPixelBounds();
-                var decoded = await OfficePreviewLoader.LoadEmbeddedMediaImageAsync(
-                    filePath,
-                    slide.MediaEntryPaths[0],
-                    Math.Min(maxW, 1280),
-                    Math.Min(maxH, 720),
-                    ct);
+            var (maxW, maxH) = GetViewportPixelBounds();
+            int imgCapW = Math.Min(maxW, 1280);
+            int imgCapH = Math.Min(maxH, slide.MediaEntryPaths.Count > 1 ? 420 : 680);
 
-                if (!ct.IsCancellationRequested && decoded is { } img)
+            int loaded = 0;
+            foreach (var mediaPath in slide.MediaEntryPaths.Take(4))
+            {
+                try
                 {
-                    SlideHeroImage.Source = FileDetailsService.CreateWriteableBitmapFromBgra(img.BgraPixels, img.Width, img.Height);
-                    SlideHeroImage.Visibility = Visibility.Visible;
+                    var decoded = await OfficePreviewLoader.LoadEmbeddedMediaImageAsync(
+                        filePath,
+                        mediaPath,
+                        imgCapW,
+                        imgCapH,
+                        ct);
+
+                    if (!ct.IsCancellationRequested && decoded is { } img)
+                    {
+                        var imageControl = new Image
+                        {
+                            Source = FileDetailsService.CreateWriteableBitmapFromBgra(img.BgraPixels, img.Width, img.Height),
+                            MaxHeight = slide.MediaEntryPaths.Count > 1 ? 260 : 380,
+                            Stretch = Stretch.Uniform,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                        };
+                        SlideImagesPanel.Children.Add(imageControl);
+                        loaded++;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Skip unsupported embedded vector/legacy formats (e.g. EMF/WMF).
                 }
             }
-            catch (OperationCanceledException)
+
+            if (loaded > 0)
             {
-                throw;
-            }
-            catch
-            {
-                // Ignore unsupported embedded media format (e.g., EMF/WMF).
+                SlideImagesPanel.Visibility = Visibility.Visible;
             }
         }
 
@@ -1011,22 +1348,38 @@ public sealed partial class PreviewWindow : Window
         }
     }
 
-    private bool TryActivateShellPreviewHandler(string filePath)
+    private async Task<bool> TryActivateShellPreviewHandlerAsync(string filePath, CancellationToken ct)
     {
         _shellPreviewHost ??= new ShellPreviewHandlerHost();
-        var bounds = GetViewportScreenRect();
-        if (_shellPreviewHost.TryAttach(_hwnd, filePath, bounds, _isPinned, _isDarkTheme))
+
+        // Guard against CloseOnFocusLost firing if EXCEL.EXE / POWERPNT.EXE briefly touches focus during DoPreview().
+        _suppressFocusLostClose = true;
+        try
         {
-            ShowOnlyPanel(ShellPreviewFramePanel);
-            return true;
+            bool attached = await _shellPreviewHost.TryAttachAsync(
+                _hwnd,
+                filePath,
+                GetViewportScreenRect,
+                _isPinned,
+                _isDarkTheme,
+                ct);
+
+            if (attached)
+            {
+                ShowOnlyPanel(ShellPreviewFramePanel);
+                return true;
+            }
+            return false;
         }
-        return false;
+        finally
+        {
+            _suppressFocusLostClose = false;
+        }
     }
 
     private NativeMethods.RECT GetViewportScreenRect()
     {
-        uint dpi = NativeMethods.GetDpiForWindow(_hwnd);
-        double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+        double scale = GetEffectiveDpiScale();
 
         // 13 DIP inset aligns cleanly inside ShellPreviewFramePanel's 12px padding + 1px card border.
         int inset = (int)Math.Round(13 * scale);
@@ -1131,9 +1484,9 @@ public sealed partial class PreviewWindow : Window
             SummaryHashLabel.Visibility = Visibility.Visible;
             SummaryHashText.Visibility = Visibility.Visible;
 
-            // Avoid reading multi-hundred-MB unknown binaries into memory automatically;
-            // auto-hash only small files (<= 64 MB) and offer a manual Compute button above that.
-            if (details.SizeBytes <= 64 * 1024 * 1024)
+            // Avoid reading large unknown binaries into RAM/SSD automatically;
+            // auto-hash only small files (<= 16 MB) and offer a manual Compute button above that.
+            if (details.SizeBytes <= 16 * 1024 * 1024)
             {
                 ComputeHashButton.Visibility = Visibility.Collapsed;
                 SummaryHashText.Text = "Computing...";
@@ -1141,7 +1494,7 @@ public sealed partial class PreviewWindow : Window
             }
             else
             {
-                SummaryHashText.Text = "File larger than 64 MB";
+                SummaryHashText.Text = "File larger than 16 MB";
                 ComputeHashButton.Visibility = Visibility.Visible;
             }
         }
@@ -1183,10 +1536,14 @@ public sealed partial class PreviewWindow : Window
         _pdfSession = null;
         _currentSlides = null;
         _currentSlideIndex = 0;
+        _currentSheets = null;
+        _currentSheetIndex = 0;
 
         PreviewImage.Source = null;
         PdfPageImage.Source = null;
-        SlideHeroImage.Source = null;
+        SlideImagesPanel.Children.Clear();
+        SpreadsheetGridHost.Children.Clear();
+        SheetTabsPanel.Children.Clear();
         TitleFileIcon.Source = null;
         SummaryFileIcon.Source = null;
         AudioAlbumArt.Source = null;
@@ -1249,6 +1606,7 @@ public sealed partial class PreviewWindow : Window
         TextPanel.Visibility = Visibility.Collapsed;
         ShellPreviewFramePanel.Visibility = Visibility.Collapsed;
         SlideDeckPanel.Visibility = Visibility.Collapsed;
+        SpreadsheetPanel.Visibility = Visibility.Collapsed;
         OfficePanel.Visibility = Visibility.Collapsed;
         ArchivePanel.Visibility = Visibility.Collapsed;
         FontPanel.Visibility = Visibility.Collapsed;
@@ -1440,12 +1798,12 @@ public sealed partial class PreviewWindow : Window
         }
     }
 
-    private void UseShellPreviewButton_Click(object sender, RoutedEventArgs e)
+    private async void UseShellPreviewButton_Click(object sender, RoutedEventArgs e)
     {
         if (string.IsNullOrEmpty(_currentFilePath) || _currentDetails is null) return;
-        if (TryActivateShellPreviewHandler(_currentFilePath))
+        if (await TryActivateShellPreviewHandlerAsync(_currentFilePath, CancellationToken.None))
         {
-            UpdateDetailsStrip(_currentDetails, "Windows Shell Preview");
+            UpdateDetailsStrip(_currentDetails, "Native Office Preview");
         }
     }
 

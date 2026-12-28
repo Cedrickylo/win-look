@@ -65,50 +65,48 @@ public sealed class KeyboardHookService : IDisposable
         _hookHandle = 0;
     }
 
-    private nint HookCallback(int nCode, nint wParam, nint lParam)
+    private unsafe nint HookCallback(int nCode, nint wParam, nint lParam)
     {
-        if (nCode >= 0 && _enabled)
+        if (nCode >= 0 && _enabled && (int)wParam == NativeMethods.WM_KEYDOWN)
         {
-            int msg = (int)wParam;
-            if (msg == NativeMethods.WM_KEYDOWN)
+            // Direct pointer read (zero marshaling allocation on every keystroke system-wide).
+            var info = (NativeMethods.KBDLLHOOKSTRUCT*)lParam;
+
+            // Fast-path exit: when preview is closed, ignore 99.9% of keys in 2 CPU instructions
+            // before touching GetAsyncKeyState or GetForegroundWindow.
+            int vk = (int)info->vkCode;
+            bool isOpen = IsPreviewOpenProvider?.Invoke() ?? false;
+
+            if (!isOpen)
             {
-                var info = Marshal.PtrToStructure<NativeMethods.KBDLLHOOKSTRUCT>(lParam);
-
-                // Never react to injected keys (prevents recursion).
-                if ((info.flags & (NativeMethods.LLKHF_INJECTED | NativeMethods.LLKHF_LOWER_IL_INJECTED)) == 0)
+                if (vk == NativeMethods.VK_SPACE
+                    && (info->flags & (NativeMethods.LLKHF_INJECTED | NativeMethods.LLKHF_LOWER_IL_INJECTED)) == 0
+                    && !AreModifiersHeld())
                 {
-                    int vk = (int)info.vkCode;
-                    bool isOpen = IsPreviewOpenProvider?.Invoke() ?? false;
-
-                    if (isOpen)
+                    nint fgHwnd = NativeMethods.GetForegroundWindow();
+                    if (IsEligibleExplorerOrDesktopFocus(fgHwnd))
                     {
-                        if (ShouldInterceptWhileOpen() && !AreModifiersHeld())
-                        {
-                            if (vk is NativeMethods.VK_SPACE or NativeMethods.VK_ESCAPE)
-                            {
-                                _dispatcherQueue.TryEnqueue(() => CloseRequested?.Invoke(this, EventArgs.Empty));
-                                return 1;
-                            }
-
-                            if (vk is NativeMethods.VK_LEFT or NativeMethods.VK_RIGHT or NativeMethods.VK_UP or NativeMethods.VK_DOWN)
-                            {
-                                int capturedVk = vk;
-                                _dispatcherQueue.TryEnqueue(() => ArrowNavigationRequested?.Invoke(this, capturedVk));
-                                return 1;
-                            }
-                        }
-                    }
-                    else if (vk == NativeMethods.VK_SPACE && !AreModifiersHeld())
-                    {
-                        nint fgHwnd = NativeMethods.GetForegroundWindow();
-                        if (IsEligibleExplorerOrDesktopFocus(fgHwnd))
-                        {
-                            nint capturedFg = fgHwnd;
-                            _dispatcherQueue.TryEnqueue(() => SpaceTriggerRequested?.Invoke(this, capturedFg));
-                            return 1;
-                        }
+                        nint capturedFg = fgHwnd;
+                        _dispatcherQueue.TryEnqueue(() => SpaceTriggerRequested?.Invoke(this, capturedFg));
+                        return 1;
                     }
                 }
+            }
+            else if ((vk is NativeMethods.VK_SPACE or NativeMethods.VK_ESCAPE
+                      or NativeMethods.VK_LEFT or NativeMethods.VK_RIGHT or NativeMethods.VK_UP or NativeMethods.VK_DOWN)
+                     && (info->flags & (NativeMethods.LLKHF_INJECTED | NativeMethods.LLKHF_LOWER_IL_INJECTED)) == 0
+                     && ShouldInterceptWhileOpen()
+                     && !AreModifiersHeld())
+            {
+                if (vk is NativeMethods.VK_SPACE or NativeMethods.VK_ESCAPE)
+                {
+                    _dispatcherQueue.TryEnqueue(() => CloseRequested?.Invoke(this, EventArgs.Empty));
+                    return 1;
+                }
+
+                int capturedVk = vk;
+                _dispatcherQueue.TryEnqueue(() => ArrowNavigationRequested?.Invoke(this, capturedVk));
+                return 1;
             }
         }
 

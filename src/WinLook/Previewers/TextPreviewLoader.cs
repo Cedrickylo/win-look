@@ -1,11 +1,12 @@
+using System.Buffers;
 using System.Text;
 using WinLook.Models;
 
 namespace WinLook.Previewers;
 
 /// <summary>
-/// Streams text and source code files capped to the first 256 KB by default,
-/// with an on-demand full load option when the user clicks "Load rest".
+/// Streams text and source code files capped to the first 256 KB by default using ArrayPool
+/// to avoid LOH allocations, with an on-demand full load option when the user clicks "Load rest".
 /// </summary>
 public static class TextPreviewLoader
 {
@@ -32,43 +33,50 @@ public static class TextPreviewLoader
             ? (int)Math.Min(totalBytes, maxBytes.Value)
             : (int)Math.Min(totalBytes, 32 * 1024 * 1024); // Safety cap at 32 MB for UI text layout
 
-        byte[] buffer = new byte[bytesToRead];
-        int totalRead = 0;
-        while (totalRead < bytesToRead)
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(Math.Max(1, bytesToRead));
+        try
         {
-            int read = await fs.ReadAsync(buffer.AsMemory(totalRead, bytesToRead - totalRead), ct).ConfigureAwait(false);
-            if (read == 0) break;
-            totalRead += read;
+            int totalRead = 0;
+            while (totalRead < bytesToRead)
+            {
+                int read = await fs.ReadAsync(buffer.AsMemory(totalRead, bytesToRead - totalRead), ct).ConfigureAwait(false);
+                if (read == 0) break;
+                totalRead += read;
+            }
+
+            ct.ThrowIfCancellationRequested();
+
+            var (encoding, preambleLen) = DetectEncoding(buffer.AsSpan(0, totalRead));
+            int validLen = totalRead;
+
+            // Avoid cutting a multi-byte UTF-8 sequence mid-character when truncated at 256 KB.
+            if (totalRead < totalBytes && encoding.CodePage == Encoding.UTF8.CodePage)
+            {
+                validLen = TrimTrailingIncompleteUtf8(buffer, totalRead);
+            }
+
+            string text = encoding.GetString(buffer, preambleLen, Math.Max(0, validLen - preambleLen));
+            // Normalize NUL bytes if any so WinUI TextBox doesn't silently truncate rendering.
+            if (text.Contains('\0'))
+            {
+                text = text.Replace('\0', ' ');
+            }
+
+            int lineCount = CountLines(text);
+            bool isTruncated = totalRead < totalBytes;
+
+            return new TextPreviewData(
+                Content: text,
+                EncodingName: encoding.WebName.ToUpperInvariant(),
+                LineCount: lineCount,
+                LoadedBytes: validLen,
+                TotalBytes: totalBytes,
+                IsTruncated: isTruncated);
         }
-
-        ct.ThrowIfCancellationRequested();
-
-        var (encoding, preambleLen) = DetectEncoding(buffer.AsSpan(0, totalRead));
-        int validLen = totalRead;
-
-        // Avoid cutting a multi-byte UTF-8 sequence mid-character when truncated at 256 KB.
-        if (totalRead < totalBytes && encoding.CodePage == Encoding.UTF8.CodePage)
+        finally
         {
-            validLen = TrimTrailingIncompleteUtf8(buffer, totalRead);
+            ArrayPool<byte>.Shared.Return(buffer);
         }
-
-        string text = encoding.GetString(buffer, preambleLen, Math.Max(0, validLen - preambleLen));
-        // Normalize NUL bytes if any so WinUI TextBox doesn't silently truncate rendering.
-        if (text.Contains('\0'))
-        {
-            text = text.Replace('\0', ' ');
-        }
-
-        int lineCount = CountLines(text);
-        bool isTruncated = totalRead < totalBytes;
-
-        return new TextPreviewData(
-            Content: text,
-            EncodingName: encoding.WebName.ToUpperInvariant(),
-            LineCount: lineCount,
-            LoadedBytes: validLen,
-            TotalBytes: totalBytes,
-            IsTruncated: isTruncated);
     }
 
     private static (Encoding Encoding, int PreambleLength) DetectEncoding(ReadOnlySpan<byte> data)

@@ -52,6 +52,8 @@ public sealed unsafe class TrayIconService : IDisposable
     private bool _iconAdded;
     private bool _disposed;
 
+    public event EventHandler? SystemAppearanceChanged;
+
     public TrayIconService(
         KeepAwakeService keepAwake,
         StartupService startup,
@@ -80,18 +82,21 @@ public sealed unsafe class TrayIconService : IDisposable
         _wndProcDelegate = WndProc;
         _taskbarCreatedMsg = NativeMethods.RegisterWindowMessageW("TaskbarCreated");
 
-        EnableDarkModeMenus();
+        SyncSystemMenuTheme();
         CreateMessageWindow();
         AddOrUpdateTrayIcon();
 
         _keepAwake.StateChanged += OnKeepAwakeStateChanged;
     }
 
-    private static void EnableDarkModeMenus()
+    private static void SyncSystemMenuTheme()
     {
         try
         {
-            NativeMethods.SetPreferredAppMode(NativeMethods.PreferredAppMode.AllowDark);
+            bool isLightSystem = IsLightTaskbarTheme();
+            NativeMethods.SetPreferredAppMode(isLightSystem
+                ? NativeMethods.PreferredAppMode.ForceLight
+                : NativeMethods.PreferredAppMode.ForceDark);
             NativeMethods.FlushMenuThemes();
         }
         catch
@@ -209,10 +214,11 @@ public sealed unsafe class TrayIconService : IDisposable
             AddOrUpdateTrayIcon();
             return 0;
         }
-        else if (msg == NativeMethods.WM_SETTINGCHANGE)
+        else if (msg is NativeMethods.WM_SETTINGCHANGE or NativeMethods.WM_THEMECHANGED or NativeMethods.WM_DWMCOLORIZATIONCOLORCHANGED)
         {
-            EnableDarkModeMenus();
+            SyncSystemMenuTheme();
             AddOrUpdateTrayIcon();
+            SystemAppearanceChanged?.Invoke(this, EventArgs.Empty);
         }
 
         return NativeMethods.DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -221,6 +227,9 @@ public sealed unsafe class TrayIconService : IDisposable
     private void ShowContextMenu()
     {
         if (_hwnd == 0) return;
+
+        // Re-sync menu light/dark theme right before display so changes in Windows Settings reflect immediately.
+        SyncSystemMenuTheme();
 
         var state = _keepAwake.CurrentState;
         bool quickPreviewOn = _getQuickPreviewEnabled();

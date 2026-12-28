@@ -89,6 +89,13 @@ public sealed record PptSlideInfo(
     IReadOnlyList<string> MediaEntryPaths,
     string? BackgroundHex);
 
+public sealed record SpreadsheetSheetData(
+    string Name,
+    int ColumnCount,
+    int TotalRowsParsed,
+    bool IsTruncated,
+    IReadOnlyList<string[]> Rows);
+
 public sealed record OfficeDocumentData(
     string DocumentKind,
     string? Title,
@@ -99,7 +106,8 @@ public sealed record OfficeDocumentData(
     bool IsTruncated,
     bool CanUseShellPreviewHandler,
     IReadOnlyList<PptSlideInfo>? Slides = null,
-    IReadOnlyList<string>? EmbeddedImagePaths = null);
+    IReadOnlyList<string>? EmbeddedImagePaths = null,
+    IReadOnlyList<SpreadsheetSheetData>? Sheets = null);
 
 public sealed record FontPreviewData(
     string FamilyName,

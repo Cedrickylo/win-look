@@ -42,8 +42,8 @@ public sealed class PdfPreviewSession : IDisposable
     {
         ct.ThrowIfCancellationRequested();
 
-        int cappedW = Math.Clamp(maxPixelWidth, 320, 2400);
-        int cappedH = Math.Clamp(maxPixelHeight, 320, 2400);
+        int cappedW = Math.Clamp(maxPixelWidth, 320, 2560);
+        int cappedH = Math.Clamp(maxPixelHeight, 320, 2560);
 
         // 1. Primary: PDFium via Docnet.Core (note: Docnet requires dimOne <= dimTwo!).
         try

@@ -9,41 +9,19 @@ using WinLook.Models;
 namespace WinLook.Previewers;
 
 /// <summary>
-/// Lightweight OpenXML metadata, text, and visual slide/media previewer for .docx, .xlsx, and .pptx
-/// using System.IO.Compression + XDocument directly (zero Office COM interop startup lag).
+/// Lightweight OpenXML metadata, spreadsheet grid, and visual slide/media previewer for
+/// .docx/.docm, .xlsx/.xlsm, and .pptx/.pptm/.ppsx using System.IO.Compression + XDocument directly.
 /// </summary>
 public static partial class OfficePreviewLoader
 {
     private const int MaxPreviewChars = 120_000;
+    private const int MaxSheetRows = 120;
+    private const int MaxSheetCols = 26;
 
     private static readonly HashSet<string> SupportedEmbeddedImageExts = new(StringComparer.OrdinalIgnoreCase)
     {
         ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"
     };
-
-    /// <summary>
-    /// Fast header-only central-directory count of slides in a .pptx package (no extraction).
-    /// </summary>
-    public static int TryGetPptxSlideCount(string filePath)
-    {
-        if (!Path.GetExtension(filePath).Equals(".pptx", StringComparison.OrdinalIgnoreCase))
-        {
-            return 0;
-        }
-
-        try
-        {
-            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var zip = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
-            return zip.Entries.Count(e =>
-                e.FullName.StartsWith("ppt/slides/slide", StringComparison.OrdinalIgnoreCase)
-                && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase));
-        }
-        catch
-        {
-            return 0;
-        }
-    }
 
     public static Task<OfficeDocumentData> LoadAsync(string filePath, CancellationToken ct)
     {
@@ -63,9 +41,9 @@ public static partial class OfficePreviewLoader
 
             return ext switch
             {
-                ".docx" => ReadDocx(zip, title, author, lastModBy, pages, words, hasShellHandler, ct),
-                ".xlsx" => ReadXlsx(zip, title, author, lastModBy, hasShellHandler, ct),
-                ".pptx" => ReadPptx(zip, title, author, lastModBy, slides, hasShellHandler, ct),
+                ".docx" or ".docm" => ReadDocx(zip, title, author, lastModBy, pages, words, hasShellHandler, ct),
+                ".xlsx" or ".xlsm" => ReadXlsx(zip, title, author, lastModBy, hasShellHandler, ct),
+                ".pptx" or ".pptm" or ".ppsx" => ReadPptx(zip, title, author, lastModBy, slides, hasShellHandler, ct),
                 _ => new OfficeDocumentData("Office Document", title, author, lastModBy, null, string.Empty, false, hasShellHandler),
             };
         }, ct);
@@ -254,7 +232,7 @@ public static partial class OfficePreviewLoader
         CancellationToken ct)
     {
         var sharedStrings = new List<string>();
-        var ssEntry = zip.GetEntry("xl/sharedStrings.xml");
+        var ssEntry = FindZipEntryIgnoreCase(zip, "xl/sharedStrings.xml");
         if (ssEntry is not null)
         {
             using var stream = ssEntry.Open();
@@ -267,87 +245,57 @@ public static partial class OfficePreviewLoader
             }
         }
 
-        var sheetNames = new List<string>();
-        var wbEntry = zip.GetEntry("xl/workbook.xml");
+        // Resolve exact worksheet paths from xl/workbook.xml + xl/_rels/workbook.xml.rels
+        // (supports Google Sheets, LibreOffice, openpyxl, and non-standard sheet filenames).
+        var relMap = ReadWorkbookRelationships(zip, "xl/_rels/workbook.xml.rels");
+        var resolvedSheets = new List<(string Name, ZipArchiveEntry Entry)>();
+
+        var wbEntry = FindZipEntryIgnoreCase(zip, "xl/workbook.xml");
         if (wbEntry is not null)
         {
             using var stream = wbEntry.Open();
             var doc = XDocument.Load(stream);
             var ns = doc.Root?.GetDefaultNamespace() ?? XNamespace.None;
+            XNamespace r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
             foreach (var sheet in doc.Descendants(ns + "sheet"))
             {
-                string? name = sheet.Attribute("name")?.Value;
-                if (!string.IsNullOrWhiteSpace(name)) sheetNames.Add(name);
+                string name = sheet.Attribute("name")?.Value ?? $"Sheet {resolvedSheets.Count + 1}";
+                string? relId = sheet.Attribute(r + "id")?.Value;
+                if (!string.IsNullOrEmpty(relId) && relMap.TryGetValue(relId, out string? target))
+                {
+                    var entry = FindZipEntryIgnoreCase(zip, target);
+                    if (entry is not null)
+                    {
+                        resolvedSheets.Add((name, entry));
+                    }
+                }
             }
         }
 
-        var sheetEntries = zip.Entries
-            .Where(e => e.FullName.StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase)
-                     && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(e => ExtractTrailingNumber(e.FullName))
-            .ToList();
+        if (resolvedSheets.Count == 0)
+        {
+            int idx = 1;
+            foreach (var e in zip.Entries
+                .Where(e => e.FullName.StartsWith("xl/worksheets/", StringComparison.OrdinalIgnoreCase)
+                         && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(e => ExtractTrailingNumber(e.FullName)))
+            {
+                resolvedSheets.Add(($"Sheet {idx++}", e));
+            }
+        }
 
-        var sb = new StringBuilder();
-        bool truncated = false;
-
-        for (int sIdx = 0; sIdx < sheetEntries.Count && sIdx < 5; sIdx++)
+        var sheets = new List<SpreadsheetSheetData>(Math.Min(resolvedSheets.Count, 12));
+        for (int sIdx = 0; sIdx < resolvedSheets.Count && sIdx < 12; sIdx++)
         {
             ct.ThrowIfCancellationRequested();
-            string header = sIdx < sheetNames.Count ? sheetNames[sIdx] : $"Sheet {sIdx + 1}";
-            if (sb.Length > 0) sb.AppendLine();
-            sb.AppendLine($"── {header} ──");
-
-            using var stream = sheetEntries[sIdx].Open();
-            var doc = XDocument.Load(stream);
-            var ns = doc.Root?.GetDefaultNamespace() ?? XNamespace.None;
-
-            int rowCount = 0;
-            foreach (var row in doc.Descendants(ns + "row"))
-            {
-                ct.ThrowIfCancellationRequested();
-                if (rowCount++ >= 80)
-                {
-                    truncated = true;
-                    break;
-                }
-
-                var cells = new List<string>();
-                foreach (var c in row.Elements(ns + "c").Take(24))
-                {
-                    string? type = c.Attribute("t")?.Value;
-                    string val = c.Element(ns + "v")?.Value
-                              ?? c.Element(ns + "is")?.Value
-                              ?? string.Empty;
-
-                    if (type == "s" && int.TryParse(val, out int ssIndex) && ssIndex >= 0 && ssIndex < sharedStrings.Count)
-                    {
-                        val = sharedStrings[ssIndex];
-                    }
-                    else if (type == "b")
-                    {
-                        val = val == "1" ? "TRUE" : "FALSE";
-                    }
-
-                    cells.Add(val.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' '));
-                }
-
-                if (cells.Any(x => !string.IsNullOrEmpty(x)))
-                {
-                    sb.AppendLine(string.Join("\t", cells));
-                }
-
-                if (sb.Length >= MaxPreviewChars)
-                {
-                    truncated = true;
-                    break;
-                }
-            }
-
-            if (truncated) break;
+            var (sheetName, entry) = resolvedSheets[sIdx];
+            sheets.Add(ParseWorksheetGrid(sheetName, entry, sharedStrings, ct));
         }
 
-        int totalSheets = Math.Max(sheetNames.Count, sheetEntries.Count);
-        string? unitLabel = totalSheets > 0 ? $"{totalSheets} {(totalSheets == 1 ? "sheet" : "sheets")}" : null;
+        string? unitLabel = resolvedSheets.Count > 0
+            ? $"{resolvedSheets.Count} {(resolvedSheets.Count == 1 ? "sheet" : "sheets")}"
+            : null;
 
         return new OfficeDocumentData(
             DocumentKind: "Excel Workbook",
@@ -355,9 +303,119 @@ public static partial class OfficePreviewLoader
             Author: author,
             LastModifiedBy: lastModBy,
             UnitCountLabel: unitLabel,
-            PreviewText: sb.ToString().TrimEnd(),
-            IsTruncated: truncated || sheetEntries.Count > 5,
-            CanUseShellPreviewHandler: hasShellHandler);
+            PreviewText: string.Empty,
+            IsTruncated: resolvedSheets.Count > 12,
+            CanUseShellPreviewHandler: hasShellHandler,
+            Sheets: sheets);
+    }
+
+    private static SpreadsheetSheetData ParseWorksheetGrid(
+        string sheetName,
+        ZipArchiveEntry entry,
+        List<string> sharedStrings,
+        CancellationToken ct)
+    {
+        using var stream = entry.Open();
+        var doc = XDocument.Load(stream);
+        var ns = doc.Root?.GetDefaultNamespace() ?? XNamespace.None;
+
+        var rawRows = new List<Dictionary<int, string>>();
+        int maxCol = 0;
+        bool truncated = false;
+
+        foreach (var row in doc.Descendants(ns + "row"))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (rawRows.Count >= MaxSheetRows)
+            {
+                truncated = true;
+                break;
+            }
+
+            var rowDict = new Dictionary<int, string>();
+            int fallbackCol = 0;
+
+            foreach (var c in row.Elements(ns + "c"))
+            {
+                string? cellRef = c.Attribute("r")?.Value;
+                int colIdx = !string.IsNullOrEmpty(cellRef) ? ParseColumnIndex(cellRef) : fallbackCol;
+                fallbackCol = colIdx + 1;
+
+                if (colIdx < 0 || colIdx >= MaxSheetCols) continue;
+
+                string? type = c.Attribute("t")?.Value;
+                string val = string.Empty;
+
+                if (type == "inlineStr")
+                {
+                    var isEl = c.Element(ns + "is");
+                    if (isEl is not null)
+                    {
+                        val = string.Concat(isEl.Descendants(ns + "t").Select(t => t.Value));
+                    }
+                }
+                else
+                {
+                    val = c.Element(ns + "v")?.Value ?? string.Empty;
+                    if (type == "s" && int.TryParse(val, out int ssIdx) && ssIdx >= 0 && ssIdx < sharedStrings.Count)
+                    {
+                        val = sharedStrings[ssIdx];
+                    }
+                    else if (type == "b")
+                    {
+                        val = val == "1" ? "TRUE" : "FALSE";
+                    }
+                }
+
+                val = val.Replace('\r', ' ').Replace('\n', ' ').Trim();
+                if (!string.IsNullOrEmpty(val))
+                {
+                    rowDict[colIdx] = val;
+                    if (colIdx + 1 > maxCol) maxCol = colIdx + 1;
+                }
+            }
+
+            if (rowDict.Count > 0)
+            {
+                rawRows.Add(rowDict);
+            }
+        }
+
+        int colCount = Math.Clamp(maxCol, 1, MaxSheetCols);
+        var rows = new List<string[]>(rawRows.Count);
+        foreach (var dict in rawRows)
+        {
+            var arr = new string[colCount];
+            for (int c = 0; c < colCount; c++)
+            {
+                arr[c] = dict.TryGetValue(c, out string? v) ? v : string.Empty;
+            }
+            rows.Add(arr);
+        }
+
+        return new SpreadsheetSheetData(sheetName, colCount, rows.Count, truncated, rows);
+    }
+
+    private static int ParseColumnIndex(string cellRef)
+    {
+        int col = 0;
+        for (int i = 0; i < cellRef.Length; i++)
+        {
+            char ch = cellRef[i];
+            if (ch is >= 'A' and <= 'Z')
+            {
+                col = col * 26 + (ch - 'A' + 1);
+            }
+            else if (ch is >= 'a' and <= 'z')
+            {
+                col = col * 26 + (ch - 'a' + 1);
+            }
+            else
+            {
+                break;
+            }
+        }
+        return col - 1;
     }
 
     private static OfficeDocumentData ReadPptx(
@@ -379,6 +437,9 @@ public static partial class OfficePreviewLoader
         XNamespace p = "http://schemas.openxmlformats.org/presentationml/2006/main";
         XNamespace r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
+        var thumbEntry = FindZipEntryIgnoreCase(zip, "docProps/thumbnail.jpeg")
+                      ?? FindZipEntryIgnoreCase(zip, "docProps/thumbnail.png");
+
         var slideList = new List<PptSlideInfo>(slideEntries.Count);
 
         for (int i = 0; i < slideEntries.Count; i++)
@@ -387,13 +448,11 @@ public static partial class OfficePreviewLoader
             var slideEntry = slideEntries[i];
             string slideFileName = Path.GetFileName(slideEntry.FullName);
 
-            // Parse per-slide relationships to locate embedded slide images (ppt/media/*).
             var relMap = ReadSlideRelationships(zip, $"ppt/slides/_rels/{slideFileName}.rels");
 
             using var stream = slideEntry.Open();
             var doc = XDocument.Load(stream);
 
-            // Detect slide background solid RGB hex if defined
             string? bgHex = doc.Descendants(p + "bg")
                 .Descendants(a + "srgbClr")
                 .Select(el => el.Attribute("val")?.Value)
@@ -408,14 +467,20 @@ public static partial class OfficePreviewLoader
                 if (!string.IsNullOrEmpty(relId)
                     && relMap.TryGetValue(relId, out string? targetPath)
                     && SupportedEmbeddedImageExts.Contains(Path.GetExtension(targetPath))
-                    && zip.GetEntry(targetPath) is not null
-                    && seenMedia.Add(targetPath))
+                    && FindZipEntryIgnoreCase(zip, targetPath) is { } foundMedia
+                    && seenMedia.Add(foundMedia.FullName))
                 {
-                    mediaList.Add(targetPath);
+                    mediaList.Add(foundMedia.FullName);
                 }
             }
 
-            // Extract slide title and body text cleanly
+            // If Slide 1 has no direct raster media, use the package's rendered Slide 1 thumbnail if present.
+            if (i == 0 && mediaList.Count == 0 && thumbEntry is not null)
+            {
+                mediaList.Add(thumbEntry.FullName);
+            }
+
+            // Extract title, body shapes, grouped shapes, and table rows cleanly.
             string slideTitle = string.Empty;
             var bodyLines = new List<string>();
 
@@ -446,7 +511,22 @@ public static partial class OfficePreviewLoader
                 }
             }
 
-            // If no explicit title placeholder, promote first short line as title
+            // Extract text inside PowerPoint tables (<a:tbl>)
+            foreach (var tbl in doc.Descendants(a + "tbl"))
+            {
+                foreach (var tr in tbl.Elements(a + "tr"))
+                {
+                    var cells = tr.Elements(a + "tc")
+                        .Select(tc => string.Concat(tc.Descendants(a + "t").Select(t => t.Value)).Trim())
+                        .Where(s => !string.IsNullOrEmpty(s))
+                        .ToList();
+                    if (cells.Count > 0)
+                    {
+                        bodyLines.Add(string.Join("  |  ", cells));
+                    }
+                }
+            }
+
             if (string.IsNullOrEmpty(slideTitle) && bodyLines.Count > 0)
             {
                 slideTitle = bodyLines[0];
@@ -476,10 +556,16 @@ public static partial class OfficePreviewLoader
             Slides: slideList);
     }
 
-    private static Dictionary<string, string> ReadSlideRelationships(ZipArchive zip, string relsPath)
+    private static ZipArchiveEntry? FindZipEntryIgnoreCase(ZipArchive zip, string path)
+    {
+        return zip.GetEntry(path)
+            ?? zip.Entries.FirstOrDefault(e => e.FullName.Equals(path, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static Dictionary<string, string> ReadWorkbookRelationships(ZipArchive zip, string relsPath)
     {
         var map = new Dictionary<string, string>(StringComparer.Ordinal);
-        var entry = zip.GetEntry(relsPath);
+        var entry = FindZipEntryIgnoreCase(zip, relsPath);
         if (entry is null) return map;
 
         try
@@ -494,7 +580,40 @@ public static partial class OfficePreviewLoader
                 string? target = rel.Attribute("Target")?.Value;
                 if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(target)) continue;
 
-                // Normalize relative OpenXML targets like "../media/image1.png" -> "ppt/media/image1.png"
+                string normalized = target.Replace('\\', '/').TrimStart('/');
+                if (!normalized.StartsWith("xl/", StringComparison.OrdinalIgnoreCase))
+                {
+                    normalized = "xl/" + normalized;
+                }
+                map[id] = normalized;
+            }
+        }
+        catch
+        {
+            // Ignore malformed rels.
+        }
+
+        return map;
+    }
+
+    private static Dictionary<string, string> ReadSlideRelationships(ZipArchive zip, string relsPath)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        var entry = FindZipEntryIgnoreCase(zip, relsPath);
+        if (entry is null) return map;
+
+        try
+        {
+            using var stream = entry.Open();
+            var doc = XDocument.Load(stream);
+            var ns = doc.Root?.GetDefaultNamespace() ?? XNamespace.None;
+
+            foreach (var rel in doc.Descendants(ns + "Relationship"))
+            {
+                string? id = rel.Attribute("Id")?.Value;
+                string? target = rel.Attribute("Target")?.Value;
+                if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(target)) continue;
+
                 string normalized = target.Replace('\\', '/');
                 if (normalized.StartsWith("../", StringComparison.Ordinal))
                 {

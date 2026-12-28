@@ -21,6 +21,45 @@ internal static unsafe partial class NativeMethods
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     internal static partial nint GetModuleHandleW(string? lpModuleName);
 
+    // ---- Process EcoQoS (Efficiency Mode), Priority & Working Set Trim ----
+    internal const int ProcessPowerThrottling = 4;
+    internal const uint PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1;
+    internal const uint PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1;
+
+    internal const uint NORMAL_PRIORITY_CLASS = 0x00000020;
+    internal const uint BELOW_NORMAL_PRIORITY_CLASS = 0x00004000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PROCESS_POWER_THROTTLING_STATE
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    [LibraryImport("kernel32.dll")]
+    internal static partial nint GetCurrentProcess();
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetProcessInformation(
+        nint hProcess,
+        int processInformationClass,
+        void* processInformation,
+        int processInformationSize);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetPriorityClass(nint hProcess, uint dwPriorityClass);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetProcessWorkingSetSizeEx(
+        nint hProcess,
+        nint dwMinimumWorkingSetSize,
+        nint dwMaximumWorkingSetSize,
+        uint flags);
+
     // ---- Hooks & Keyboard ----
     internal const int WH_KEYBOARD_LL = 13;
     internal const int WH_MOUSE_LL = 14;
@@ -155,6 +194,8 @@ internal static unsafe partial class NativeMethods
     internal const uint WM_USER = 0x0400;
     internal const uint WM_APP = 0x8000;
     internal const uint WM_SETTINGCHANGE = 0x001A;
+    internal const uint WM_THEMECHANGED = 0x031A;
+    internal const uint WM_DWMCOLORIZATIONCOLORCHANGED = 0x0320;
     internal const uint WM_LBUTTONUP = 0x0202;
     internal const uint WM_RBUTTONUP = 0x0205;
     internal const uint WM_CONTEXTMENU = 0x007B;
@@ -302,6 +343,11 @@ internal static unsafe partial class NativeMethods
 
     [LibraryImport("user32.dll")]
     internal static partial uint GetDpiForWindow(nint hwnd);
+
+    internal const int MDT_EFFECTIVE_DPI = 0;
+
+    [LibraryImport("shcore.dll")]
+    internal static partial int GetDpiForMonitor(nint hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
     [LibraryImport("user32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     internal static partial uint RegisterWindowMessageW(string lpString);

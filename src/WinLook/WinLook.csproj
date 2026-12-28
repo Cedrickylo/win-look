@@ -17,6 +17,16 @@
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">win-x64</RuntimeIdentifier>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+
+    <!-- Memory, CPU, and Storage optimizations -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+    <SatelliteResourceLanguages>en-US</SatelliteResourceLanguages>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+
     <AssemblyName>WinLook</AssemblyName>
     <RootNamespace>WinLook</RootNamespace>
     <Version>1.0.0</Version>
@@ -31,9 +41,16 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
+    <!-- Reference modular Windows App SDK WinUI packages only (omits ~55 MB of unused AI/ML/ONNX/DirectML/Widgets/Search DLLs) -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="2.7.2" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.DWrite" Version="2.7.2" />
+
     <PackageReference Include="Docnet.Core" Version="2.6.0" />
     <PackageReference Include="SharpCompress" Version="1.0.0" />
-    <PackageReference Include="Magick.NET-Q8-AnyCPU" Version="15.1.2" />
+
+    <!-- Architecture-specific Magick.NET-Q8 avoids shipping unused x86/ARM64/x64 native DLLs -->
+    <PackageReference Include="Magick.NET-Q8-x64" Version="15.1.2" Condition="'$(Platform)' == 'x64' OR '$(RuntimeIdentifier)' == 'win-x64'" />
+    <PackageReference Include="Magick.NET-Q8-arm64" Version="15.1.2" Condition="'$(Platform)' == 'ARM64' OR '$(RuntimeIdentifier)' == 'win-arm64'" />
   </ItemGroup>
 </Project>

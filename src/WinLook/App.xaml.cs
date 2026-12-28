@@ -44,6 +44,12 @@ public partial class App : Application
             getAutoPlayMedia: () => _coordinator.AutoPlayMedia,
             setAutoPlayMedia: enabled => _coordinator.AutoPlayMedia = enabled,
             onExitRequested: RequestExit);
+
+        _trayIcon.SystemAppearanceChanged += (_, _) => _coordinator?.NotifySystemAppearanceChanged();
+
+        // Start in Windows 11 Efficiency Mode (EcoQoS) so idle & Keep Awake draw minimal CPU/battery.
+        ResourceOptimizer.SetEfficiencyMode(true);
+        _ = Task.Delay(1500).ContinueWith(_ => ResourceOptimizer.TrimMemoryToIdleBaseline(), TaskScheduler.Default);
     }
 
     private void RequestExit()

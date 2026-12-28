@@ -8,12 +8,16 @@ namespace WinLook.Previewers;
 /// <summary>
 /// Hosts native Windows Shell IPreviewHandler (e.g. Microsoft Word, Excel, PowerPoint previewers)
 /// inside a framed, rounded-corner owned popup aligned inside PreviewWindow's inset viewport,
-/// applying IPreviewHandlerVisuals for theme integration and tearing down immediately on close/switch.
+/// with transient COM retry, exact PowerPoint scrollbar clamping, and immediate teardown on close/switch.
 /// </summary>
-internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
+internal sealed class ShellPreviewHandlerHost : IDisposable
 {
     private const string PreviewHandlerIidString = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
     private const string HostClassName = "WinLook_PreviewHandlerHost_v1";
+
+    private const int RPC_E_CALL_REJECTED = unchecked((int)0x80010001);
+    private const int RPC_E_SERVERCALL_RETRYLATER = unchecked((int)0x8001010A);
+    private const int CO_E_SERVER_EXEC_FAILURE = unchecked((int)0x80080005);
 
     private static bool s_classRegistered;
     private static readonly NativeMethods.WndProc s_wndProc = HostWndProc;
@@ -34,6 +38,7 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
 
     public bool IsActive => _handler is not null && _hostHwnd != 0;
     public nint HostHwnd => _hostHwnd;
+    public int LastErrorHResult { get; private set; }
 
     public ShellPreviewHandlerHost()
     {
@@ -42,7 +47,19 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
 
     public static bool HasPreviewHandler(string extension) => TryGetPreviewHandlerClsid(extension, out _);
 
-    public static bool TryGetPreviewHandlerClsid(string extension, out Guid clsid)
+    public static bool HasMarkOfTheWeb(string filePath)
+    {
+        try
+        {
+            return File.Exists(filePath + ":Zone.Identifier");
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static unsafe bool TryGetPreviewHandlerClsid(string extension, out Guid clsid)
     {
         clsid = Guid.Empty;
         if (string.IsNullOrWhiteSpace(extension)) return false;
@@ -95,13 +112,78 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
         return false;
     }
 
-    public bool TryAttach(
+    /// <summary>
+    /// Attaches a registered Shell IPreviewHandler with one automatic retry for transient
+    /// out-of-process COM busy errors (common when switching rapidly between Office documents).
+    /// Must be called on the UI STA thread.
+    /// </summary>
+    public async Task<bool> TryAttachAsync(
+        nint ownerHwnd,
+        string filePath,
+        Func<NativeMethods.RECT> getScreenBounds,
+        bool isTopMost,
+        bool isDarkTheme,
+        CancellationToken ct)
+    {
+        bool hasMotw = HasMarkOfTheWeb(filePath);
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var bounds = getScreenBounds();
+            if (TryAttachCore(ownerHwnd, filePath, bounds, isTopMost, isDarkTheme, out int failHr))
+            {
+                // Nudge SetRect shortly after DoPreview so Excel's EXCEL7/EXCEL9 child finishes sizing cleanly.
+                _ = RefreshRectDelayedAsync(getScreenBounds, isTopMost, ct);
+                return true;
+            }
+
+            LastErrorHResult = failHr;
+
+            // Do not waste time retrying if Windows Protected View blocked a Mark-of-the-Web file.
+            if (hasMotw && failHr == unchecked((int)0x80004005))
+            {
+                return false;
+            }
+
+            // Retry once if the out-of-process Office COM server was transiently busy tearing down a prior preview.
+            if (attempt == 0 && (failHr is RPC_E_CALL_REJECTED or RPC_E_SERVERCALL_RETRYLATER or CO_E_SERVER_EXEC_FAILURE or unchecked((int)0x80004005)))
+            {
+                await Task.Delay(220, ct);
+                continue;
+            }
+
+            return false;
+        }
+
+        return false;
+    }
+
+    private async Task RefreshRectDelayedAsync(Func<NativeMethods.RECT> getScreenBounds, bool isTopMost, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(180, ct);
+            if (!ct.IsCancellationRequested && IsActive)
+            {
+                UpdateBounds(getScreenBounds(), isTopMost);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private unsafe bool TryAttachCore(
         nint ownerHwnd,
         string filePath,
         NativeMethods.RECT screenBounds,
         bool isTopMost,
-        bool isDarkTheme)
+        bool isDarkTheme,
+        out int failHr)
     {
+        failHr = 0;
         Unload();
 
         string ext = Path.GetExtension(filePath);
@@ -122,12 +204,14 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
 
             if (hr < 0 || comObj is not IPreviewHandler handler)
             {
+                failHr = hr;
                 SafeReleaseCom(comObj);
                 return false;
             }
 
-            if (!InitializeHandler(comObj, filePath))
+            if (!InitializeHandler(comObj, filePath, out int initHr))
             {
+                failHr = initHr;
                 SafeReleaseCom(comObj);
                 ReleaseInitObjects();
                 return false;
@@ -135,8 +219,8 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
 
             EnsureHostWindowClassRegistered();
 
-            int width = Math.Max(1, screenBounds.Width);
-            int height = Math.Max(1, screenBounds.Height);
+            int width = Math.Max(100, screenBounds.Width);
+            int height = Math.Max(100, screenBounds.Height);
 
             _ownerHwnd = ownerHwnd;
             _hostHwnd = NativeMethods.CreateWindowExW(
@@ -160,16 +244,13 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
                 return false;
             }
 
-            // Native Windows 11 subtle rounded corners & dark-mode hint on the hosted frame.
             int cornerPref = NativeMethods.DWMWCP_ROUNDSMALL;
             NativeMethods.DwmSetWindowAttribute(_hostHwnd, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(int));
             int darkAttr = isDarkTheme ? 1 : 0;
             NativeMethods.DwmSetWindowAttribute(_hostHwnd, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, &darkAttr, sizeof(int));
 
-            // Apply Windows Shell IPreviewHandlerVisuals so compatible handlers match Light/Dark theme.
             if (comObj is IPreviewHandlerVisuals visuals)
             {
-                // COLORREF is 0x00BBGGRR
                 uint bgColor = isDarkTheme ? 0x00202020u : 0x00FFFFFFu;
                 uint textColor = isDarkTheme ? 0x00FFFFFFu : 0x001A1A1Au;
                 try
@@ -179,7 +260,7 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
                 }
                 catch
                 {
-                    // Optional interface; ignore if handler declines.
+                    // Optional interface.
                 }
             }
 
@@ -191,8 +272,10 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
                 Bottom = height,
             };
 
-            if (handler.SetWindow(_hostHwnd, localRect) < 0)
+            int setWinHr = handler.SetWindow(_hostHwnd, localRect);
+            if (setWinHr < 0)
             {
+                failHr = setWinHr;
                 try { handler.Unload(); } catch { }
                 SafeReleaseCom(comObj);
                 ReleaseInitObjects();
@@ -211,8 +294,10 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
                 height,
                 NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
 
-            if (handler.DoPreview() < 0)
+            int previewHr = handler.DoPreview();
+            if (previewHr < 0)
             {
+                failHr = previewHr;
                 try { handler.Unload(); } catch { }
                 SafeReleaseCom(comObj);
                 ReleaseInitObjects();
@@ -226,7 +311,9 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
             _handler = handler;
 
             if (ext.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
-                || ext.Equals(".ppt", StringComparison.OrdinalIgnoreCase))
+                || ext.Equals(".ppt", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".pptm", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".ppsx", StringComparison.OrdinalIgnoreCase))
             {
                 _isPowerPointHost = true;
                 _pptScrollbarHwnd = 0;
@@ -235,8 +322,16 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
 
             return true;
         }
+        catch (COMException comEx)
+        {
+            failHr = comEx.HResult;
+            Unload();
+            SafeReleaseCom(comObj);
+            return false;
+        }
         catch
         {
+            failHr = unchecked((int)0x80004005);
             Unload();
             SafeReleaseCom(comObj);
             return false;
@@ -245,18 +340,23 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
 
     public bool ContainsWindow(nint hwnd)
     {
-        if (!IsActive || _hostHwnd == 0 || hwnd == 0) return false;
+        // Note: check _hostHwnd != 0 even while DoPreview() is still initializing (_handler not yet assigned)
+        // so CloseOnFocusLost never prematurely closes during Excel/PowerPoint startup.
+        if (_hostHwnd == 0 || hwnd == 0) return false;
         if (hwnd == _hostHwnd || NativeMethods.IsChild(_hostHwnd, hwnd)) return true;
 
         nint root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
         return root == _hostHwnd || (root != 0 && NativeMethods.IsChild(_hostHwnd, root));
     }
 
-    private bool InitializeHandler(object comObj, string filePath)
+    private bool InitializeHandler(object comObj, string filePath, out int lastHr)
     {
+        lastHr = 0;
+
         if (comObj is IInitializeWithFile initFile)
         {
-            if (initFile.Initialize(filePath, NativeMethods.STGM_READ) >= 0)
+            lastHr = initFile.Initialize(filePath, NativeMethods.STGM_READ);
+            if (lastHr >= 0)
             {
                 return true;
             }
@@ -264,36 +364,47 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
 
         if (comObj is IInitializeWithStream initStream)
         {
-            if (NativeMethods.SHCreateStreamOnFileEx(
+            int stHr = NativeMethods.SHCreateStreamOnFileEx(
                 filePath,
                 NativeMethods.STGM_READ | NativeMethods.STGM_SHARE_DENY_NONE,
                 0,
                 fCreate: false,
                 0,
-                out IStream stream) >= 0)
+                out IStream stream);
+            if (stHr >= 0)
             {
                 _comStream = stream;
-                if (initStream.Initialize(stream, NativeMethods.STGM_READ) >= 0)
+                lastHr = initStream.Initialize(stream, NativeMethods.STGM_READ);
+                if (lastHr >= 0)
                 {
                     return true;
                 }
                 SafeReleaseCom(_comStream);
                 _comStream = null;
             }
+            else
+            {
+                lastHr = stHr;
+            }
         }
 
         if (comObj is IInitializeWithItem initItem)
         {
-            if (NativeMethods.SHCreateItemFromParsingName(filePath, 0, ShellGuids.IID_IShellItem, out object? itemObj) >= 0
-                && itemObj is IShellItem shellItem)
+            int itemHr = NativeMethods.SHCreateItemFromParsingName(filePath, 0, ShellGuids.IID_IShellItem, out object? itemObj);
+            if (itemHr >= 0 && itemObj is IShellItem shellItem)
             {
                 _shellItem = shellItem;
-                if (initItem.Initialize(shellItem, NativeMethods.STGM_READ) >= 0)
+                lastHr = initItem.Initialize(shellItem, NativeMethods.STGM_READ);
+                if (lastHr >= 0)
                 {
                     return true;
                 }
                 SafeReleaseCom(_shellItem);
                 _shellItem = null;
+            }
+            else
+            {
+                lastHr = itemHr;
             }
         }
 
@@ -436,12 +547,12 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
         return found;
     }
 
-    private nint MouseWheelHookCallback(int nCode, nint wParam, nint lParam)
+    private unsafe nint MouseWheelHookCallback(int nCode, nint wParam, nint lParam)
     {
         if (nCode >= 0 && (int)wParam == NativeMethods.WM_MOUSEWHEEL && _hostHwnd != 0 && _isPowerPointHost)
         {
-            var info = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
-            nint targetHwnd = NativeMethods.WindowFromPoint(info.pt);
+            var info = (NativeMethods.MSLLHOOKSTRUCT*)lParam;
+            nint targetHwnd = NativeMethods.WindowFromPoint(info->pt);
 
             if (targetHwnd != 0 && ContainsWindow(targetHwnd))
             {
@@ -460,9 +571,8 @@ internal sealed unsafe class ShellPreviewHandlerHost : IDisposable
                             ? Math.Max(si.nMin, si.nMax - (int)si.nPage + 1)
                             : si.nMax;
 
-                        short wheelDelta = unchecked((short)((info.mouseData >> 16) & 0xFFFF));
+                        short wheelDelta = unchecked((short)((info->mouseData >> 16) & 0xFFFF));
 
-                        // Stop strictly at real Slide 1 when scrolling up, and real Last Slide when scrolling down.
                         if (wheelDelta > 0 && si.nPos <= si.nMin)
                         {
                             return 1;
