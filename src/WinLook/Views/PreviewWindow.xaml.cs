@@ -67,6 +67,7 @@ public sealed partial class PreviewWindow : Window
     private bool _closeOnFocusLost;
     private bool _autoPlayMedia;
     private bool _suppressFocusLostClose;
+    private long _suppressFocusLostUntilTick;
     private bool _isDarkTheme;
     private ElementTheme? _docCanvasThemeOverride;
     private bool _isClosing;
@@ -213,6 +214,31 @@ public sealed partial class PreviewWindow : Window
         }
     }
 
+    private bool IsFocusLostSuppressed() =>
+        _suppressFocusLostClose || Environment.TickCount64 < _suppressFocusLostUntilTick;
+
+    public T RunWithFocusLostSuppressed<T>(Func<T> action)
+    {
+        bool wasForeground = NativeMethods.GetForegroundWindow() == _hwnd;
+        _suppressFocusLostUntilTick = Environment.TickCount64 + 300;
+        bool prevSuppress = _suppressFocusLostClose;
+        _suppressFocusLostClose = true;
+        try
+        {
+            T result = action();
+            if (wasForeground && _isVisible && !_isClosing && NativeMethods.GetForegroundWindow() != _hwnd)
+            {
+                NativeMethods.SetForegroundWindow(_hwnd);
+            }
+            return result;
+        }
+        finally
+        {
+            _suppressFocusLostClose = prevSuppress;
+            _suppressFocusLostUntilTick = Environment.TickCount64 + 200;
+        }
+    }
+
     private void OnSystemForegroundChanged(
         nint hWinEventHook,
         uint eventType,
@@ -222,7 +248,7 @@ public sealed partial class PreviewWindow : Window
         uint dwEventThread,
         uint dwmsEventTime)
     {
-        if (!_closeOnFocusLost || !_isVisible || _isClosing || _suppressFocusLostClose)
+        if (!_closeOnFocusLost || !_isVisible || _isClosing || IsFocusLostSuppressed())
         {
             return;
         }
@@ -487,7 +513,7 @@ public sealed partial class PreviewWindow : Window
             return;
         }
 
-        if (!_closeOnFocusLost || !_isVisible || _isClosing || _suppressFocusLostClose)
+        if (!_closeOnFocusLost || !_isVisible || _isClosing || IsFocusLostSuppressed())
         {
             return;
         }
@@ -501,7 +527,7 @@ public sealed partial class PreviewWindow : Window
         // or modal dialogs (Open With / Share) do not spuriously close the preview.
         await Task.Delay(75);
 
-        if (!_closeOnFocusLost || !_isVisible || _isClosing || _suppressFocusLostClose)
+        if (!_closeOnFocusLost || !_isVisible || _isClosing || IsFocusLostSuppressed())
         {
             return;
         }
@@ -969,6 +995,7 @@ public sealed partial class PreviewWindow : Window
         ct.ThrowIfCancellationRequested();
 
         ShowOnlyPanel(PdfPanel);
+        PdfScrollViewer.ChangeView(0, 0, 1.0f, disableAnimation: true);
         ApplyPdfPageResult(firstPage, details);
     }
 
@@ -1839,7 +1866,14 @@ public sealed partial class PreviewWindow : Window
         TextPreviewBox.Text = string.Empty;
         OfficeContentBox.Text = string.Empty;
 
+        ResetZoomAndScroll();
         HideAllPanels();
+    }
+
+    private void ResetZoomAndScroll()
+    {
+        PdfScrollViewer.ChangeView(0, 0, 1.0f, disableAnimation: true);
+        WordPageScrollViewer.ChangeView(0, 0, 1.0f, disableAnimation: true);
     }
 
     private void DisposeActiveMediaPlayer()

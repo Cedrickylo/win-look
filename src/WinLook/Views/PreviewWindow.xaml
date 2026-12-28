@@ -235,6 +235,7 @@
                 </Grid.RowDefinitions>
 
                 <ScrollViewer
+                    x:Name="PdfScrollViewer"
                     Grid.Row="0"
                     Padding="16"
                     HorizontalScrollBarVisibility="Auto"

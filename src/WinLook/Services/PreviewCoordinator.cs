@@ -127,8 +127,9 @@ public sealed class PreviewCoordinator : IDisposable
     {
         if (_disposed || _previewWindow is not { IsPreviewVisible: true }) return;
 
-        // Immediately advance selection in Explorer/Desktop so selection feels instant.
-        string? nextPath = _shellExplorer.NavigateAndGetSelection(vkCode);
+        // Immediately advance selection in Explorer/Desktop while suppressing focus-lost close
+        // so navigation-induced foreground flicker never dismisses the preview.
+        string? nextPath = _previewWindow.RunWithFocusLostSuppressed(() => _shellExplorer.NavigateAndGetSelection(vkCode));
         if (string.IsNullOrWhiteSpace(nextPath)) return;
 
         if (string.Equals(nextPath, _pendingPath, StringComparison.OrdinalIgnoreCase))
