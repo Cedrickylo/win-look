@@ -49,6 +49,8 @@ public partial class App : Application
             setCloseOnFocusLost: enabled => _coordinator.CloseOnFocusLost = enabled,
             getAutoPlayMedia: () => _coordinator.AutoPlayMedia,
             setAutoPlayMedia: enabled => _coordinator.AutoPlayMedia = enabled,
+            getAutoResizeToContent: () => _coordinator.AutoResizeToContent,
+            setAutoResizeToContent: enabled => _coordinator.AutoResizeToContent = enabled,
             onExitRequested: RequestExit);
 
         _trayIcon.SystemAppearanceChanged += (_, _) => _coordinator?.NotifySystemAppearanceChanged();

@@ -21,6 +21,43 @@ internal static unsafe partial class NativeMethods
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     internal static partial nint GetModuleHandleW(string? lpModuleName);
 
+    internal const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    internal static partial nint OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CloseHandle(nint hObject);
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool QueryFullProcessImageNameW(nint hProcess, uint dwFlags, char* lpExeName, ref uint lpdwSize);
+
+    internal static string GetProcessImageName(uint processId)
+    {
+        if (processId == 0) return string.Empty;
+        nint hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+        if (hProcess == 0) return string.Empty;
+        try
+        {
+            Span<char> buffer = stackalloc char[512];
+            uint size = (uint)buffer.Length;
+            fixed (char* ptr = buffer)
+            {
+                if (QueryFullProcessImageNameW(hProcess, 0, ptr, ref size) && size > 0)
+                {
+                    return new string(buffer[..(int)size]);
+                }
+            }
+            return string.Empty;
+        }
+        finally
+        {
+            CloseHandle(hProcess);
+        }
+    }
+
     // ---- Process EcoQoS (Efficiency Mode), Priority & Working Set Trim ----
     internal const int ProcessPowerThrottling = 4;
     internal const uint PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1;
@@ -189,6 +226,9 @@ internal static unsafe partial class NativeMethods
 
     // ---- Window Inspection & Messaging ----
     internal const uint WM_DESTROY = 0x0002;
+    internal const uint WM_CLOSE = 0x0010;
+    internal const uint WM_QUERYENDSESSION = 0x0011;
+    internal const uint WM_ENDSESSION = 0x0016;
     internal const uint WM_COMMAND = 0x0111;
     internal const uint WM_NCLBUTTONDOWN = 0x00A1;
     internal const uint WM_USER = 0x0400;
@@ -292,6 +332,20 @@ internal static unsafe partial class NativeMethods
         fixed (char* ptr = buffer)
         {
             int len = GetClassNameW(hWnd, ptr, buffer.Length);
+            return len > 0 ? new string(buffer[..len]) : string.Empty;
+        }
+    }
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    internal static partial int GetWindowTextW(nint hWnd, char* lpString, int nMaxCount);
+
+    internal static string GetWindowText(nint hWnd)
+    {
+        if (hWnd == 0) return string.Empty;
+        Span<char> buffer = stackalloc char[256];
+        fixed (char* ptr = buffer)
+        {
+            int len = GetWindowTextW(hWnd, ptr, buffer.Length);
             return len > 0 ? new string(buffer[..len]) : string.Empty;
         }
     }

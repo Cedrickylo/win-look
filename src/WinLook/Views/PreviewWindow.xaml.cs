@@ -63,11 +63,18 @@ public sealed partial class PreviewWindow : Window
     private double _currentDpiScale = 1.0;
     private bool _xamlRootHooked;
     private bool _isVisible;
+    private bool _isPendingReveal;
+    private nint _pendingAnchorHwnd;
     private bool _isPinned;
     private bool _closeOnFocusLost;
     private bool _autoPlayMedia;
+    private bool _autoResizeToContent;
     private bool _suppressFocusLostClose;
     private long _suppressFocusLostUntilTick;
+    private nint _castFlyoutActiveHwnd;
+    private bool _isDraggingWindow;
+    private NativeMethods.POINT _dragStartCursor;
+    private PointInt32 _dragStartWindowPos;
     private bool _isDarkTheme;
     private ElementTheme? _docCanvasThemeOverride;
     private bool _isClosing;
@@ -84,7 +91,8 @@ public sealed partial class PreviewWindow : Window
     public PreviewWindow(
         bool initialAlwaysOnTop = false,
         bool initialCloseOnFocusLost = false,
-        bool initialAutoPlayMedia = true)
+        bool initialAutoPlayMedia = true,
+        bool initialAutoResizeToContent = true)
     {
         InitializeComponent();
 
@@ -103,6 +111,7 @@ public sealed partial class PreviewWindow : Window
         SetAlwaysOnTop(initialAlwaysOnTop, raiseEvent: false);
         _closeOnFocusLost = initialCloseOnFocusLost;
         _autoPlayMedia = initialAutoPlayMedia;
+        _autoResizeToContent = initialAutoResizeToContent;
 
         _uiSettings.ColorValuesChanged += OnUiSettingsChanged;
         _uiSettings.AdvancedEffectsEnabledChanged += OnUiSettingsChanged;
@@ -193,6 +202,11 @@ public sealed partial class PreviewWindow : Window
         _autoPlayMedia = enabled;
     }
 
+    public void SetAutoResizeToContent(bool enabled)
+    {
+        _autoResizeToContent = enabled;
+    }
+
     private void UpdateForegroundWinEventHook()
     {
         bool shouldHook = _isVisible && _closeOnFocusLost && !_isClosing;
@@ -277,7 +291,80 @@ public sealed partial class PreviewWindow : Window
         }
 
         NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
-        return pid == (uint)Environment.ProcessId;
+        if (pid == (uint)Environment.ProcessId)
+        {
+            return true;
+        }
+
+        // Ignore transient foreground hops to the Windows taskbar, system tray, or overflow popup
+        // so clicking WinLook's taskbar/tray icon does not dismiss the preview.
+        if (IsTaskbarOrTrayWindow(hwnd))
+        {
+            return true;
+        }
+
+        // Ignore Windows Cast / device picker flyouts spawned by clicking inside the media player.
+        if (_activeMediaElement is not null)
+        {
+            if (hwnd == _castFlyoutActiveHwnd && _castFlyoutActiveHwnd != 0)
+            {
+                return true;
+            }
+
+            if (IsCursorInsidePreviewWindow() && IsCastFlyoutCandidate(hwnd, pid))
+            {
+                _castFlyoutActiveHwnd = hwnd;
+                return true;
+            }
+        }
+
+        _castFlyoutActiveHwnd = 0;
+        return false;
+    }
+
+    private bool IsCursorInsidePreviewWindow()
+    {
+        if (!NativeMethods.GetCursorPos(out var pt) || !NativeMethods.GetWindowRect(_hwnd, out var rect))
+        {
+            return false;
+        }
+
+        return pt.X >= rect.Left && pt.X <= rect.Right && pt.Y >= rect.Top && pt.Y <= rect.Bottom;
+    }
+
+    private static bool IsTaskbarOrTrayWindow(nint hwnd)
+    {
+        string className = NativeMethods.GetWindowClassName(hwnd);
+        return className.Equals("Shell_TrayWnd", StringComparison.Ordinal)
+            || className.Equals("Shell_SecondaryTrayWnd", StringComparison.Ordinal)
+            || className.Equals("NotifyIconOverflowWindow", StringComparison.Ordinal)
+            || className.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.Ordinal);
+    }
+
+    private static bool IsCastFlyoutCandidate(nint hwnd, uint pid)
+    {
+        string className = NativeMethods.GetWindowClassName(hwnd);
+        if (className.Contains("Cast", StringComparison.OrdinalIgnoreCase)
+            || className.Contains("DevicePicker", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string title = NativeMethods.GetWindowText(hwnd);
+        if (title.Contains("Cast", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string imagePath = NativeMethods.GetProcessImageName(pid);
+        if (string.IsNullOrEmpty(imagePath)) return false;
+
+        string exeName = Path.GetFileName(imagePath);
+        return exeName.Equals("CastToDevice.exe", StringComparison.OrdinalIgnoreCase)
+            || exeName.Equals("WMPDMVUI.exe", StringComparison.OrdinalIgnoreCase)
+            || exeName.Equals("PickerHost.exe", StringComparison.OrdinalIgnoreCase)
+            || exeName.Equals("ShellExperienceHost.exe", StringComparison.OrdinalIgnoreCase)
+            || exeName.Equals("ShellHost.exe", StringComparison.OrdinalIgnoreCase);
     }
 
     private void ApplyAppIcon()
@@ -442,18 +529,27 @@ public sealed partial class PreviewWindow : Window
 
         if (!wasVisible)
         {
+            _isVisible = true;
+            _isPendingReveal = true;
+            _pendingAnchorHwnd = anchorExplorerHwnd;
             CenterOnTargetMonitor(anchorExplorerHwnd);
             PrepareOpenAnimationState();
-            _isVisible = true;
-            ApplySystemVisualSettings();
-            _appWindow.Show();
-            SetAlwaysOnTop(_isPinned, raiseEvent: false);
-            NativeMethods.SetForegroundWindow(_hwnd);
-            PlayOpenAnimation();
-            UpdateForegroundWinEventHook();
         }
 
         _ = LoadFileInPlaceAsync(filePath);
+    }
+
+    private void RevealWindowIfPending()
+    {
+        if (!_isPendingReveal || _isClosing) return;
+        _isPendingReveal = false;
+
+        ApplySystemVisualSettings();
+        _appWindow.Show();
+        SetAlwaysOnTop(_isPinned, raiseEvent: false);
+        NativeMethods.SetForegroundWindow(_hwnd);
+        PlayOpenAnimation();
+        UpdateForegroundWinEventHook();
     }
 
     public void HotSwapFile(string filePath)
@@ -466,13 +562,15 @@ public sealed partial class PreviewWindow : Window
     {
         if (!_isVisible || _isClosing) return;
         _isClosing = true;
+        bool wasPendingReveal = _isPendingReveal;
+        _isPendingReveal = false;
         UpdateForegroundWinEventHook();
 
         CancelAllPendingLoads();
         _shellPreviewHost?.Unload();
         DisposeActiveMediaPlayer();
 
-        if (!_uiSettings.AnimationsEnabled)
+        if (wasPendingReveal || !_uiSettings.AnimationsEnabled)
         {
             FinishHideAndCleanup();
             return;
@@ -565,8 +663,8 @@ public sealed partial class PreviewWindow : Window
         int minH = (int)Math.Round(460 * scale);
         int maxH = (int)Math.Round(860 * scale);
 
-        int fitMaxW = Math.Max(320, (int)(work.Width * 0.92));
-        int fitMaxH = Math.Max(240, (int)(work.Height * 0.90));
+        int fitMaxW = Math.Max(320, (int)(work.Width * 0.75));
+        int fitMaxH = Math.Max(240, (int)(work.Height * 0.75));
 
         int targetW = Math.Min(fitMaxW, Math.Clamp((int)(work.Width * 0.65), Math.Min(minW, fitMaxW), maxW));
         int targetH = Math.Min(fitMaxH, Math.Clamp((int)(work.Height * 0.75), Math.Min(minH, fitMaxH), maxH));
@@ -654,6 +752,8 @@ public sealed partial class PreviewWindow : Window
     private void FinishHideAndCleanup()
     {
         _isVisible = false;
+        _isPendingReveal = false;
+        _pendingAnchorHwnd = 0;
         _isClosing = false;
         _appWindow.Hide();
         _rootVisual.Opacity = 1f;
@@ -801,6 +901,7 @@ public sealed partial class PreviewWindow : Window
             {
                 LoadingRing.IsActive = false;
                 LoadingRing.Visibility = Visibility.Collapsed;
+                RevealWindowIfPending();
             }
         }
     }
@@ -857,17 +958,137 @@ public sealed partial class PreviewWindow : Window
         }
 
         ShowOnlyPanel(ImagePanel);
+        AutoResizeToFixedDip(760, 560);
         PreviewImage.Source = svg;
         UpdateDetailsStrip(details, "Vector SVG");
     }
 
+    private nint GetActiveMonitorHandle()
+    {
+        nint anchor = _isPendingReveal && _pendingAnchorHwnd != 0 ? _pendingAnchorHwnd : _hwnd;
+        return NativeMethods.MonitorFromWindow(anchor, NativeMethods.MONITOR_DEFAULTTONEAREST);
+    }
+
+    private (int PixelWidth, int PixelHeight) GetAutoResizeMaxDecodeBounds()
+    {
+        nint hMonitor = GetActiveMonitorHandle();
+        var mi = new NativeMethods.MONITORINFO { cbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+        if (!NativeMethods.GetMonitorInfoW(hMonitor, ref mi))
+        {
+            return GetViewportPixelBounds();
+        }
+
+        double scale = GetEffectiveDpiScale(hMonitor);
+        int maxW = Math.Max(320, (int)(mi.rcWork.Width * 0.75) - (int)Math.Round(24 * scale));
+        int maxH = Math.Max(240, (int)(mi.rcWork.Height * 0.75) - (int)Math.Round(92 * scale));
+        return (Math.Clamp(maxW, 320, 2560), Math.Clamp(maxH, 240, 1600));
+    }
+
+    private void AutoResizeToMediaDimensions(double contentWidthPx, double contentHeightPx, double chromeDipX, double chromeDipY, double minDipW, double minDipH)
+    {
+        if (!_autoResizeToContent || !_isVisible || _isClosing) return;
+        if (contentWidthPx <= 0 || contentHeightPx <= 0) return;
+
+        nint hMonitor = GetActiveMonitorHandle();
+        var mi = new NativeMethods.MONITORINFO { cbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+        if (!NativeMethods.GetMonitorInfoW(hMonitor, ref mi)) return;
+
+        double scale = GetEffectiveDpiScale(hMonitor);
+        var work = mi.rcWork;
+
+        int maxWinW = Math.Max(200, (int)(work.Width * 0.75));
+        int maxWinH = Math.Max(200, (int)(work.Height * 0.75));
+
+        int chromeW = (int)Math.Round(chromeDipX * scale);
+        int chromeH = (int)Math.Round(chromeDipY * scale);
+
+        int availW = Math.Max(120, maxWinW - chromeW);
+        int availH = Math.Max(100, maxWinH - chromeH);
+
+        // Preserve exact aspect ratio without upscaling small images past natural resolution.
+        double fitScale = Math.Min(1.0, Math.Min(availW / contentWidthPx, availH / contentHeightPx));
+        int fitW = Math.Max(1, (int)Math.Round(contentWidthPx * fitScale));
+        int fitH = Math.Max(1, (int)Math.Round(contentHeightPx * fitScale));
+
+        int minWinW = Math.Min(maxWinW, (int)Math.Round(minDipW * scale));
+        int minWinH = Math.Min(maxWinH, (int)Math.Round(minDipH * scale));
+
+        int targetW = Math.Clamp(fitW + chromeW, minWinW, maxWinW);
+        int targetH = Math.Clamp(fitH + chromeH, minWinH, maxWinH);
+
+        MoveAndResizeCentered(targetW, targetH, work);
+    }
+
+    private void AutoResizeToFixedDip(double dipWidth, double dipHeight)
+    {
+        if (!_autoResizeToContent || !_isVisible || _isClosing) return;
+
+        nint hMonitor = GetActiveMonitorHandle();
+        var mi = new NativeMethods.MONITORINFO { cbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+        if (!NativeMethods.GetMonitorInfoW(hMonitor, ref mi)) return;
+
+        double scale = GetEffectiveDpiScale(hMonitor);
+        var work = mi.rcWork;
+
+        int maxWinW = Math.Max(200, (int)(work.Width * 0.75));
+        int maxWinH = Math.Max(200, (int)(work.Height * 0.75));
+
+        int targetW = Math.Clamp((int)Math.Round(dipWidth * scale), 300, maxWinW);
+        int targetH = Math.Clamp((int)Math.Round(dipHeight * scale), 220, maxWinH);
+
+        MoveAndResizeCentered(targetW, targetH, work);
+    }
+
+    private void AutoResizeToGenerousReadingSize()
+    {
+        if (!_autoResizeToContent || !_isVisible || _isClosing) return;
+
+        nint hMonitor = GetActiveMonitorHandle();
+        var mi = new NativeMethods.MONITORINFO { cbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+        if (!NativeMethods.GetMonitorInfoW(hMonitor, ref mi)) return;
+
+        var work = mi.rcWork;
+        int targetW = Math.Max(480, (int)(work.Width * 0.75));
+        int targetH = Math.Max(360, (int)(work.Height * 0.75));
+
+        MoveAndResizeCentered(targetW, targetH, work);
+    }
+
+    private void MoveAndResizeCentered(int targetW, int targetH, NativeMethods.RECT work)
+    {
+        int curCenterX;
+        int curCenterY;
+        if (_isPendingReveal || _appWindow.Size.Width <= 0)
+        {
+            curCenterX = work.Left + work.Width / 2;
+            curCenterY = work.Top + work.Height / 2;
+        }
+        else
+        {
+            curCenterX = _appWindow.Position.X + _appWindow.Size.Width / 2;
+            curCenterY = _appWindow.Position.Y + _appWindow.Size.Height / 2;
+
+            if (curCenterX < work.Left || curCenterX > work.Right || curCenterY < work.Top || curCenterY > work.Bottom)
+            {
+                curCenterX = work.Left + work.Width / 2;
+                curCenterY = work.Top + work.Height / 2;
+            }
+        }
+
+        int x = Math.Clamp(curCenterX - targetW / 2, work.Left, Math.Max(work.Left, work.Right - targetW));
+        int y = Math.Clamp(curCenterY - targetH / 2, work.Top, Math.Max(work.Top, work.Bottom - targetH));
+
+        _appWindow.MoveAndResize(new RectInt32(x, y, targetW, targetH));
+    }
+
     private async Task LoadImageAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
     {
-        var (maxW, maxH) = GetViewportPixelBounds();
+        var (maxW, maxH) = _autoResizeToContent ? GetAutoResizeMaxDecodeBounds() : GetViewportPixelBounds();
         var decoded = await ImagePreviewDecoder.DecodeAsync(filePath, maxW, maxH, ct);
         ct.ThrowIfCancellationRequested();
 
         ShowOnlyPanel(ImagePanel);
+        AutoResizeToMediaDimensions(decoded.NaturalWidth, decoded.NaturalHeight, chromeDipX: 24, chromeDipY: 92, minDipW: 380, minDipH: 260);
 
         if (decoded.UseAnimatedBitmapImage)
         {
@@ -902,6 +1123,18 @@ public sealed partial class PreviewWindow : Window
 
         ShowOnlyPanel(VideoPanel);
 
+        double vidW = props.Width;
+        double vidH = props.Height;
+        if (props.Orientation is Windows.Storage.FileProperties.VideoOrientation.Rotate90
+            or Windows.Storage.FileProperties.VideoOrientation.Rotate270)
+        {
+            (vidW, vidH) = (vidH, vidW);
+        }
+        if (vidW > 0 && vidH > 0)
+        {
+            AutoResizeToMediaDimensions(vidW, vidH, chromeDipX: 0, chromeDipY: 68, minDipW: 420, minDipH: 260);
+        }
+
         var player = new MediaPlayer { AutoPlay = _autoPlayMedia };
         var mpe = new MediaPlayerElement
         {
@@ -935,6 +1168,7 @@ public sealed partial class PreviewWindow : Window
         ct.ThrowIfCancellationRequested();
 
         ShowOnlyPanel(AudioPanel);
+        AutoResizeToFixedDip(dipWidth: 540, dipHeight: 380);
 
         AudioTitleText.Text = meta.Title;
         AudioArtistText.Text = meta.Artist;
@@ -995,6 +1229,7 @@ public sealed partial class PreviewWindow : Window
         ct.ThrowIfCancellationRequested();
 
         ShowOnlyPanel(PdfPanel);
+        AutoResizeToGenerousReadingSize();
         PdfScrollViewer.ChangeView(0, 0, 1.0f, disableAnimation: true);
         ApplyPdfPageResult(firstPage, details);
     }
@@ -1038,6 +1273,7 @@ public sealed partial class PreviewWindow : Window
         ct.ThrowIfCancellationRequested();
 
         ShowOnlyPanel(TextPanel);
+        AutoResizeToGenerousReadingSize();
         ApplyTextData(data, details);
     }
 
@@ -1075,6 +1311,7 @@ public sealed partial class PreviewWindow : Window
                 _currentWordPages = wordPages;
                 _currentWordPageIndex = 0;
                 ShowOnlyPanel(WordDocumentPanel);
+                AutoResizeToGenerousReadingSize();
 
                 var metaParts = new List<string>();
                 if (!string.IsNullOrWhiteSpace(data.Title)) metaParts.Add(data.Title);
@@ -1101,6 +1338,7 @@ public sealed partial class PreviewWindow : Window
                 _currentSheets = sheets;
                 _currentSheetIndex = 0;
                 ShowOnlyPanel(SpreadsheetPanel);
+                AutoResizeToGenerousReadingSize();
 
                 var metaParts = new List<string> { data.DocumentKind };
                 if (!string.IsNullOrWhiteSpace(data.Author)) metaParts.Add(data.Author);
@@ -1141,6 +1379,7 @@ public sealed partial class PreviewWindow : Window
                 _currentSlides = slides;
                 _currentSlideIndex = 0;
                 ShowOnlyPanel(SlideDeckPanel);
+                AutoResizeToGenerousReadingSize();
 
                 if (blockedByMotw)
                 {
@@ -1677,6 +1916,7 @@ public sealed partial class PreviewWindow : Window
             if (attached)
             {
                 ShowOnlyPanel(ShellPreviewFramePanel);
+                AutoResizeToGenerousReadingSize();
                 return true;
             }
             return false;
@@ -1716,6 +1956,7 @@ public sealed partial class PreviewWindow : Window
         ct.ThrowIfCancellationRequested();
 
         ShowOnlyPanel(ArchivePanel);
+        AutoResizeToFixedDip(760, 560);
         ArchiveListView.ItemsSource = data.Entries;
 
         string countStr = data.IsTruncated
@@ -1734,6 +1975,7 @@ public sealed partial class PreviewWindow : Window
         ct.ThrowIfCancellationRequested();
 
         ShowOnlyPanel(FontPanel);
+        AutoResizeToFixedDip(800, 600);
         FontHeaderTitle.Text = $"{data.FamilyName} — {data.SubfamilyName}";
 
         var meta = new List<string> { data.FormatLabel };
@@ -1769,6 +2011,7 @@ public sealed partial class PreviewWindow : Window
         ct.ThrowIfCancellationRequested();
 
         ShowOnlyPanel(SummaryPanel);
+        AutoResizeToFixedDip(540, 380);
         if (largeIcon is { } ic)
         {
             SummaryFileIcon.Source = FileDetailsService.CreateWriteableBitmapFromBgra(ic.Pixels, ic.Width, ic.Height);
@@ -1839,6 +2082,7 @@ public sealed partial class PreviewWindow : Window
 
     private void ReleaseAllPreviewResources()
     {
+        _castFlyoutActiveHwnd = 0;
         _shellPreviewHost?.Unload();
         DisposeActiveMediaPlayer();
 
@@ -1965,11 +2209,53 @@ public sealed partial class PreviewWindow : Window
 
     private void TitleDragArea_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
-        if (e.GetCurrentPoint(TitleDragArea).Properties.IsLeftButtonPressed)
+        if (!e.GetCurrentPoint(TitleDragArea).Properties.IsLeftButtonPressed)
         {
-            NativeMethods.ReleaseCapture();
-            NativeMethods.SendMessageW(_hwnd, NativeMethods.WM_NCLBUTTONDOWN, NativeMethods.HTCAPTION, 0);
+            return;
         }
+
+        NativeMethods.GetCursorPos(out _dragStartCursor);
+        _dragStartWindowPos = _appWindow.Position;
+        _isDraggingWindow = true;
+        TitleDragArea.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void TitleDragArea_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_isDraggingWindow) return;
+
+        // Safety guard: end drag immediately if left mouse button is no longer held.
+        if ((NativeMethods.GetAsyncKeyState(0x01 /* VK_LBUTTON */) & 0x8000) == 0)
+        {
+            EndWindowDrag(e.Pointer);
+            return;
+        }
+
+        NativeMethods.GetCursorPos(out var currentCursor);
+        int newX = _dragStartWindowPos.X + (currentCursor.X - _dragStartCursor.X);
+        int newY = _dragStartWindowPos.Y + (currentCursor.Y - _dragStartCursor.Y);
+        _appWindow.Move(new PointInt32(newX, newY));
+        e.Handled = true;
+    }
+
+    private void TitleDragArea_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (_isDraggingWindow)
+        {
+            EndWindowDrag(e.Pointer);
+            e.Handled = true;
+        }
+    }
+
+    private void TitleDragArea_PointerCanceled(object sender, PointerRoutedEventArgs e) => EndWindowDrag(e.Pointer);
+
+    private void TitleDragArea_PointerCaptureLost(object sender, PointerRoutedEventArgs e) => _isDraggingWindow = false;
+
+    private void EndWindowDrag(Microsoft.UI.Xaml.Input.Pointer pointer)
+    {
+        _isDraggingWindow = false;
+        TitleDragArea.ReleasePointerCapture(pointer);
     }
 
     private void OpenWithButton_Click(object sender, RoutedEventArgs e)

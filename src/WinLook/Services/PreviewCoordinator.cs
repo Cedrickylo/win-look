@@ -22,6 +22,7 @@ public sealed class PreviewCoordinator : IDisposable
     private bool _alwaysOnTop;
     private bool _closeOnFocusLost;
     private bool _autoPlayMedia;
+    private bool _autoResizeToContent;
     private bool _disposed;
 
     public bool AlwaysOnTop
@@ -60,6 +61,18 @@ public sealed class PreviewCoordinator : IDisposable
         }
     }
 
+    public bool AutoResizeToContent
+    {
+        get => _autoResizeToContent;
+        set
+        {
+            if (_autoResizeToContent == value) return;
+            _autoResizeToContent = value;
+            _settings.SetAutoResizeToContent(value);
+            _previewWindow?.SetAutoResizeToContent(value);
+        }
+    }
+
     public void NotifySystemAppearanceChanged()
     {
         _previewWindow?.RefreshSystemAppearance();
@@ -91,6 +104,7 @@ public sealed class PreviewCoordinator : IDisposable
         _alwaysOnTop = _settings.GetAlwaysOnTop();
         _closeOnFocusLost = _settings.GetCloseOnFocusLost();
         _autoPlayMedia = _settings.GetAutoPlayMedia();
+        _autoResizeToContent = _settings.GetAutoResizeToContent();
 
         _keyboardHook.IsPreviewOpenProvider = () => _previewWindow is { IsPreviewVisible: true };
         _keyboardHook.PreviewWindowHwndProvider = () => _previewWindow?.Hwnd ?? 0;
@@ -167,7 +181,7 @@ public sealed class PreviewCoordinator : IDisposable
         if (_previewWindow is not null) return;
 
         // Lazily create PreviewWindow only on first Spacebar trigger so idle startup RAM is minimal.
-        _previewWindow = new PreviewWindow(_alwaysOnTop, _closeOnFocusLost, _autoPlayMedia);
+        _previewWindow = new PreviewWindow(_alwaysOnTop, _closeOnFocusLost, _autoPlayMedia, _autoResizeToContent);
         _previewWindow.PreviewClosed += OnPreviewWindowClosed;
         _previewWindow.AlwaysOnTopChanged += OnPreviewAlwaysOnTopChanged;
     }

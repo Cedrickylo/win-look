@@ -26,7 +26,8 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ; Dark wizard
 WizardStyle=modern dark
-CloseApplications=yes
+CloseApplications=force
+CloseApplicationsFilter=*.*
 RestartApplications=no
 
 [Languages]
@@ -50,4 +51,23 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#AppExe}"; Flags: runhidden skipifdoesntexist; RunOnceId: "KillWinLook"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM {#AppExe}"; Flags: runhidden skipifdoesntexist; RunOnceId: "KillWinLook"
+
+[Code]
+procedure StopRunningWinLook();
+var
+  ResultCode: Integer;
+begin
+  { Try a graceful close first so WinLook removes its tray icon and releases hooks cleanly }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(250);
+  { Force-terminate WinLook and any remaining child/background processes (e.g. older builds) }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(250);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopRunningWinLook();
+  Result := '';
+end;

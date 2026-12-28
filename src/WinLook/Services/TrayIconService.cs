@@ -29,6 +29,7 @@ public sealed unsafe class TrayIconService : IDisposable
     private const uint CmdToggleAlwaysOnTop = 1202;
     private const uint CmdToggleCloseOnFocusLost = 1203;
     private const uint CmdToggleAutoPlayMedia = 1204;
+    private const uint CmdToggleAutoResizeToContent = 1206;
     private const uint CmdToggleStartup = 1205;
     private const uint CmdExit = 1999;
 
@@ -42,6 +43,8 @@ public sealed unsafe class TrayIconService : IDisposable
     private readonly Action<bool> _setCloseOnFocusLost;
     private readonly Func<bool> _getAutoPlayMedia;
     private readonly Action<bool> _setAutoPlayMedia;
+    private readonly Func<bool> _getAutoResizeToContent;
+    private readonly Action<bool> _setAutoResizeToContent;
     private readonly Action _onExitRequested;
 
     private readonly NativeMethods.WndProc _wndProcDelegate;
@@ -65,6 +68,8 @@ public sealed unsafe class TrayIconService : IDisposable
         Action<bool> setCloseOnFocusLost,
         Func<bool> getAutoPlayMedia,
         Action<bool> setAutoPlayMedia,
+        Func<bool> getAutoResizeToContent,
+        Action<bool> setAutoResizeToContent,
         Action onExitRequested)
     {
         _keepAwake = keepAwake;
@@ -77,6 +82,8 @@ public sealed unsafe class TrayIconService : IDisposable
         _setCloseOnFocusLost = setCloseOnFocusLost;
         _getAutoPlayMedia = getAutoPlayMedia;
         _setAutoPlayMedia = setAutoPlayMedia;
+        _getAutoResizeToContent = getAutoResizeToContent;
+        _setAutoResizeToContent = setAutoResizeToContent;
         _onExitRequested = onExitRequested;
 
         _wndProcDelegate = WndProc;
@@ -220,6 +227,15 @@ public sealed unsafe class TrayIconService : IDisposable
             AddOrUpdateTrayIcon();
             SystemAppearanceChanged?.Invoke(this, EventArgs.Empty);
         }
+        else if (msg == NativeMethods.WM_QUERYENDSESSION)
+        {
+            return 1;
+        }
+        else if (msg == NativeMethods.WM_CLOSE || (msg == NativeMethods.WM_ENDSESSION && wParam != 0))
+        {
+            _onExitRequested();
+            return 0;
+        }
 
         return NativeMethods.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
@@ -236,23 +252,26 @@ public sealed unsafe class TrayIconService : IDisposable
         bool alwaysOnTopOn = _getAlwaysOnTop();
         bool closeOnFocusLostOn = _getCloseOnFocusLost();
         bool autoPlayMediaOn = _getAutoPlayMedia();
+        bool autoResizeOn = _getAutoResizeToContent();
         bool startupOn = _startup.IsEnabled();
 
         nint hMenu = NativeMethods.CreatePopupMenu();
-        nint hPresetMenu = NativeMethods.CreatePopupMenu();
-        if (hMenu == 0 || hPresetMenu == 0)
+        nint hKeepAwakeMenu = NativeMethods.CreatePopupMenu();
+        nint hPreviewOptionsMenu = NativeMethods.CreatePopupMenu();
+        if (hMenu == 0 || hKeepAwakeMenu == 0 || hPreviewOptionsMenu == 0)
         {
             if (hMenu != 0) NativeMethods.DestroyMenu(hMenu);
-            if (hPresetMenu != 0) NativeMethods.DestroyMenu(hPresetMenu);
+            if (hKeepAwakeMenu != 0) NativeMethods.DestroyMenu(hKeepAwakeMenu);
+            if (hPreviewOptionsMenu != 0) NativeMethods.DestroyMenu(hPreviewOptionsMenu);
             return;
         }
 
         try
         {
-            // Keep Awake modes (radio group)
-            NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_STRING, CmdKeepAwakeOff, "Keep Awake: Off");
-            NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_STRING, CmdKeepAwakeSystem, "Keep System Awake");
-            NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_STRING, CmdKeepAwakeDisplay, "Keep Display Awake");
+            // Keep Awake submenu (modes + duration presets)
+            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdKeepAwakeOff, "Off");
+            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdKeepAwakeSystem, "Keep System Awake");
+            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdKeepAwakeDisplay, "Keep Display Awake");
 
             uint activeModeCmd = state.Mode switch
             {
@@ -260,13 +279,14 @@ public sealed unsafe class TrayIconService : IDisposable
                 KeepAwakeMode.KeepDisplayAwake => CmdKeepAwakeDisplay,
                 _ => CmdKeepAwakeOff,
             };
-            NativeMethods.CheckMenuRadioItem(hMenu, CmdKeepAwakeOff, CmdKeepAwakeDisplay, activeModeCmd, NativeMethods.MF_BYCOMMAND);
+            NativeMethods.CheckMenuRadioItem(hKeepAwakeMenu, CmdKeepAwakeOff, CmdKeepAwakeDisplay, activeModeCmd, NativeMethods.MF_BYCOMMAND);
 
-            // Duration presets submenu (radio group)
-            NativeMethods.AppendMenuW(hPresetMenu, NativeMethods.MF_STRING, CmdPresetIndefinite, "Indefinite");
-            NativeMethods.AppendMenuW(hPresetMenu, NativeMethods.MF_STRING, CmdPreset30m, "30 minutes");
-            NativeMethods.AppendMenuW(hPresetMenu, NativeMethods.MF_STRING, CmdPreset1h, "1 hour");
-            NativeMethods.AppendMenuW(hPresetMenu, NativeMethods.MF_STRING, CmdPreset2h, "2 hours");
+            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_SEPARATOR, 0, null);
+
+            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdPresetIndefinite, "Duration: Indefinite");
+            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdPreset30m, "Duration: 30 minutes");
+            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdPreset1h, "Duration: 1 hour");
+            NativeMethods.AppendMenuW(hKeepAwakeMenu, NativeMethods.MF_STRING, CmdPreset2h, "Duration: 2 hours");
 
             uint activePresetCmd = state.Preset switch
             {
@@ -275,36 +295,41 @@ public sealed unsafe class TrayIconService : IDisposable
                 KeepAwakePreset.Hours2 => CmdPreset2h,
                 _ => CmdPresetIndefinite,
             };
-            NativeMethods.CheckMenuRadioItem(hPresetMenu, CmdPresetIndefinite, CmdPreset2h, activePresetCmd, NativeMethods.MF_BYCOMMAND);
+            NativeMethods.CheckMenuRadioItem(hKeepAwakeMenu, CmdPresetIndefinite, CmdPreset2h, activePresetCmd, NativeMethods.MF_BYCOMMAND);
 
-            string durationLabel = state.Preset switch
+            string presetShort = state.Preset switch
             {
-                KeepAwakePreset.Minutes30 => "Keep Awake Duration (30m)",
-                KeepAwakePreset.Hours1 => "Keep Awake Duration (1h)",
-                KeepAwakePreset.Hours2 => "Keep Awake Duration (2h)",
-                _ => "Keep Awake Duration (Indefinite)",
+                KeepAwakePreset.Minutes30 => "30m",
+                KeepAwakePreset.Hours1 => "1h",
+                KeepAwakePreset.Hours2 => "2h",
+                _ => string.Empty,
             };
-            NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_POPUP, (nuint)hPresetMenu, durationLabel);
+            string keepAwakeLabel = state.Mode switch
+            {
+                KeepAwakeMode.KeepSystemAwake => presetShort.Length > 0 ? $"Keep Awake (System · {presetShort})" : "Keep Awake (System)",
+                KeepAwakeMode.KeepDisplayAwake => presetShort.Length > 0 ? $"Keep Awake (Display · {presetShort})" : "Keep Awake (Display)",
+                _ => "Keep Awake (Off)",
+            };
 
-            NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_SEPARATOR, 0, null);
+            // Preview Options submenu
+            uint onTopFlags = NativeMethods.MF_STRING | (alwaysOnTopOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
+            NativeMethods.AppendMenuW(hPreviewOptionsMenu, onTopFlags, CmdToggleAlwaysOnTop, "Keep Preview Always on Top");
 
-            // Quick Preview toggle
+            uint focusLostFlags = NativeMethods.MF_STRING | (closeOnFocusLostOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
+            NativeMethods.AppendMenuW(hPreviewOptionsMenu, focusLostFlags, CmdToggleCloseOnFocusLost, "Close When Focus Lost");
+
+            uint autoPlayFlags = NativeMethods.MF_STRING | (autoPlayMediaOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
+            NativeMethods.AppendMenuW(hPreviewOptionsMenu, autoPlayFlags, CmdToggleAutoPlayMedia, "Auto-Play Media");
+
+            uint autoResizeFlags = NativeMethods.MF_STRING | (autoResizeOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
+            NativeMethods.AppendMenuW(hPreviewOptionsMenu, autoResizeFlags, CmdToggleAutoResizeToContent, "Auto-Resize Window to Content");
+
+            // Main tray menu (compact)
             uint previewFlags = NativeMethods.MF_STRING | (quickPreviewOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
             NativeMethods.AppendMenuW(hMenu, previewFlags, CmdToggleQuickPreview, "Spacebar Quick Preview");
+            NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_POPUP, (nuint)hKeepAwakeMenu, keepAwakeLabel);
+            NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_POPUP, (nuint)hPreviewOptionsMenu, "Preview Options");
 
-            // Always on Top toggle (keeps preview window above other apps)
-            uint onTopFlags = NativeMethods.MF_STRING | (alwaysOnTopOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
-            NativeMethods.AppendMenuW(hMenu, onTopFlags, CmdToggleAlwaysOnTop, "Keep Preview Always on Top");
-
-            // Close when losing focus toggle
-            uint focusLostFlags = NativeMethods.MF_STRING | (closeOnFocusLostOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
-            NativeMethods.AppendMenuW(hMenu, focusLostFlags, CmdToggleCloseOnFocusLost, "Close When Focus Lost");
-
-            // Auto-Play Media toggle
-            uint autoPlayFlags = NativeMethods.MF_STRING | (autoPlayMediaOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
-            NativeMethods.AppendMenuW(hMenu, autoPlayFlags, CmdToggleAutoPlayMedia, "Auto-Play Media");
-
-            // Run on Startup toggle
             uint startupFlags = NativeMethods.MF_STRING | (startupOn ? NativeMethods.MF_CHECKED : NativeMethods.MF_UNCHECKED);
             NativeMethods.AppendMenuW(hMenu, startupFlags, CmdToggleStartup, "Run on Startup");
 
@@ -325,16 +350,16 @@ public sealed unsafe class TrayIconService : IDisposable
             // Required per Win32 TrackPopupMenu docs so menu closes cleanly.
             NativeMethods.PostMessageW(_hwnd, 0, 0, 0);
 
-            HandleMenuCommand(selected, quickPreviewOn, alwaysOnTopOn, closeOnFocusLostOn, autoPlayMediaOn, startupOn);
+            HandleMenuCommand(selected, quickPreviewOn, alwaysOnTopOn, closeOnFocusLostOn, autoPlayMediaOn, autoResizeOn, startupOn);
         }
         finally
         {
-            // Destroying hMenu also destroys its child submenu hPresetMenu.
+            // Destroying hMenu also destroys its child submenus.
             NativeMethods.DestroyMenu(hMenu);
         }
     }
 
-    private void HandleMenuCommand(uint cmd, bool quickPreviewOn, bool alwaysOnTopOn, bool closeOnFocusLostOn, bool autoPlayMediaOn, bool startupOn)
+    private void HandleMenuCommand(uint cmd, bool quickPreviewOn, bool alwaysOnTopOn, bool closeOnFocusLostOn, bool autoPlayMediaOn, bool autoResizeOn, bool startupOn)
     {
         switch (cmd)
         {
@@ -371,6 +396,9 @@ public sealed unsafe class TrayIconService : IDisposable
                 break;
             case CmdToggleAutoPlayMedia:
                 _setAutoPlayMedia(!autoPlayMediaOn);
+                break;
+            case CmdToggleAutoResizeToContent:
+                _setAutoResizeToContent(!autoResizeOn);
                 break;
             case CmdToggleStartup:
                 _startup.SetEnabled(!startupOn);

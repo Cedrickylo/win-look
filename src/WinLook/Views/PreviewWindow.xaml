@@ -35,6 +35,10 @@
                 Grid.Column="0"
                 Background="Transparent"
                 PointerPressed="TitleDragArea_PointerPressed"
+                PointerMoved="TitleDragArea_PointerMoved"
+                PointerReleased="TitleDragArea_PointerReleased"
+                PointerCanceled="TitleDragArea_PointerCanceled"
+                PointerCaptureLost="TitleDragArea_PointerCaptureLost"
                 VerticalAlignment="Stretch">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
