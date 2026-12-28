@@ -82,6 +82,26 @@ public sealed record AudioMetadataInfo(
     uint BitrateKbps,
     ImageSource? AlbumArt);
 
+public enum WordBlockKind
+{
+    Heading1,
+    Heading2,
+    Heading3,
+    Paragraph,
+    TableRow,
+    Image,
+}
+
+public sealed record WordBlockInfo(
+    WordBlockKind Kind,
+    string Text,
+    string? MediaEntryPath = null,
+    IReadOnlyList<string>? TableCells = null);
+
+public sealed record WordPageInfo(
+    int PageNumber,
+    IReadOnlyList<WordBlockInfo> Blocks);
+
 public sealed record PptSlideInfo(
     int SlideNumber,
     string Title,
@@ -94,6 +114,7 @@ public sealed record SpreadsheetSheetData(
     int ColumnCount,
     int TotalRowsParsed,
     bool IsTruncated,
+    int[] ColumnWidths,
     IReadOnlyList<string[]> Rows);
 
 public sealed record OfficeDocumentData(
@@ -107,7 +128,8 @@ public sealed record OfficeDocumentData(
     bool CanUseShellPreviewHandler,
     IReadOnlyList<PptSlideInfo>? Slides = null,
     IReadOnlyList<string>? EmbeddedImagePaths = null,
-    IReadOnlyList<SpreadsheetSheetData>? Sheets = null);
+    IReadOnlyList<SpreadsheetSheetData>? Sheets = null,
+    IReadOnlyList<WordPageInfo>? WordPages = null);
 
 public sealed record FontPreviewData(
     string FamilyName,

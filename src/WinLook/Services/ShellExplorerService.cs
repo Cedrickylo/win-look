@@ -140,11 +140,16 @@ public sealed class ShellExplorerService : IDisposable
 
     private bool TryBindExplorerTab(IShellWindows shellWindows, nint explorerHwnd)
     {
-        // In Windows 11 tabbed Explorer, the active tab is the visible ShellTabWindowClass child.
-        nint activeTabHwnd = NativeMethods.FindWindowExW(explorerHwnd, 0, "ShellTabWindowClass", null);
+        // In Windows 11 tabbed Explorer, multiple ShellTabWindowClass children exist.
+        // Prefer the tab containing the focused SHELLDLL_DefView (exact active tab),
+        // falling back to whichever ShellTabWindowClass / IShellView is actually visible.
+        GetFocusedExplorerTargets(explorerHwnd, out nint focusedTabHwnd, out nint focusedDefViewHwnd);
+        nint visibleTabHwnd = FindVisibleShellTab(explorerHwnd);
 
         int count = shellWindows.Count;
-        object? fallbackBrowser = null;
+        object? visibleFallback = null;
+        nint visibleFallbackView = 0;
+        object? anyFallback = null;
 
         for (int i = 0; i < count; i++)
         {
@@ -164,14 +169,12 @@ public sealed class ShellExplorerService : IDisposable
                     continue;
                 }
 
-                // Verify if this tab matches the active ShellTabWindowClass or has a visible IShellView.
-                if (IsMatchingActiveTab(item, activeTabHwnd, out nint viewHwnd))
+                int matchRank = GetTabMatchRank(item, focusedTabHwnd, focusedDefViewHwnd, visibleTabHwnd, out nint viewHwnd);
+                if (matchRank == 3)
                 {
-                    if (fallbackBrowser is not null)
-                    {
-                        SafeReleaseCom(fallbackBrowser);
-                        fallbackBrowser = null;
-                    }
+                    // Exact match to the focused tab/view.
+                    SafeReleaseCom(visibleFallback);
+                    SafeReleaseCom(anyFallback);
 
                     if (BindBrowserObject(item))
                     {
@@ -183,10 +186,24 @@ public sealed class ShellExplorerService : IDisposable
                     return false;
                 }
 
-                // Keep first matching HWND as fallback if ShellTabWindowClass isn't present (legacy Explorer).
-                if (fallbackBrowser is null)
+                if (matchRank >= 1)
                 {
-                    fallbackBrowser = item;
+                    if (visibleFallback is null)
+                    {
+                        visibleFallback = item;
+                        visibleFallbackView = viewHwnd;
+                    }
+                    else
+                    {
+                        SafeReleaseCom(item);
+                    }
+                    continue;
+                }
+
+                // Keep first matching HWND as fallback if ShellTabWindowClass isn't present (legacy Explorer).
+                if (anyFallback is null)
+                {
+                    anyFallback = item;
                 }
                 else
                 {
@@ -199,56 +216,131 @@ public sealed class ShellExplorerService : IDisposable
             }
         }
 
-        if (fallbackBrowser is not null)
+        if (visibleFallback is not null)
         {
-            if (BindBrowserObject(fallbackBrowser))
+            SafeReleaseCom(anyFallback);
+            if (BindBrowserObject(visibleFallback))
+            {
+                _activeListHwnd = FindDirectUiChild(visibleFallbackView);
+                return true;
+            }
+            SafeReleaseCom(visibleFallback);
+        }
+
+        if (anyFallback is not null)
+        {
+            if (BindBrowserObject(anyFallback))
             {
                 return true;
             }
-            SafeReleaseCom(fallbackBrowser);
+            SafeReleaseCom(anyFallback);
         }
 
         return false;
     }
 
-    private static bool IsMatchingActiveTab(object browserObj, nint activeTabHwnd, out nint viewHwnd)
+    private static void GetFocusedExplorerTargets(nint explorerHwnd, out nint focusedTabHwnd, out nint focusedDefViewHwnd)
+    {
+        focusedTabHwnd = 0;
+        focusedDefViewHwnd = 0;
+
+        uint threadId = NativeMethods.GetWindowThreadProcessId(explorerHwnd, out _);
+        if (threadId == 0) return;
+
+        var gui = new NativeMethods.GUITHREADINFO { cbSize = Marshal.SizeOf<NativeMethods.GUITHREADINFO>() };
+        if (!NativeMethods.GetGUIThreadInfo(threadId, ref gui) || gui.hwndFocus == 0)
+        {
+            return;
+        }
+
+        nint current = gui.hwndFocus;
+        for (int depth = 0; depth < 16 && current != 0 && current != explorerHwnd; depth++)
+        {
+            string cls = NativeMethods.GetWindowClassName(current);
+            if (focusedDefViewHwnd == 0 && cls.Equals("SHELLDLL_DefView", StringComparison.Ordinal))
+            {
+                focusedDefViewHwnd = current;
+            }
+            else if (focusedTabHwnd == 0 && cls.Equals("ShellTabWindowClass", StringComparison.Ordinal))
+            {
+                focusedTabHwnd = current;
+                break;
+            }
+
+            current = NativeMethods.GetParent(current);
+        }
+    }
+
+    private static nint FindVisibleShellTab(nint explorerHwnd)
+    {
+        nint child = 0;
+        while ((child = NativeMethods.FindWindowExW(explorerHwnd, child, "ShellTabWindowClass", null)) != 0)
+        {
+            if (NativeMethods.IsWindowVisible(child))
+            {
+                return child;
+            }
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Returns:
+    /// 3 = exact match to the focused tab or focused SHELLDLL_DefView
+    /// 2 = matches the visible ShellTabWindowClass child
+    /// 1 = active IShellView window is visible
+    /// 0 = not a match
+    /// </summary>
+    private static int GetTabMatchRank(
+        object browserObj,
+        nint focusedTabHwnd,
+        nint focusedDefViewHwnd,
+        nint visibleTabHwnd,
+        out nint viewHwnd)
     {
         viewHwnd = 0;
-        if (browserObj is not IServiceProviderCom sp) return false;
+        if (browserObj is not IServiceProviderCom sp) return 0;
 
         int hr = sp.QueryService(ShellGuids.SID_STopLevelBrowser, ShellGuids.IID_IShellBrowser, out object? sbObj);
         if (hr != 0 || sbObj is not IShellBrowser sb)
         {
-            SafeReleaseCom(sbObj);
-            return false;
+            return 0;
         }
 
         IShellView? view = null;
         try
         {
-            if (activeTabHwnd != 0 && sb.GetWindow(out nint tabHwnd) == 0 && tabHwnd == activeTabHwnd)
-            {
-                if (sb.QueryActiveShellView(out view) == 0 && view is not null)
-                {
-                    view.GetWindow(out viewHwnd);
-                }
-                return true;
-            }
+            nint tabHwnd = 0;
+            sb.GetWindow(out tabHwnd);
 
             if (sb.QueryActiveShellView(out view) == 0 && view is not null)
             {
-                if (view.GetWindow(out viewHwnd) == 0 && viewHwnd != 0 && NativeMethods.IsWindowVisible(viewHwnd))
-                {
-                    return true;
-                }
+                view.GetWindow(out viewHwnd);
             }
 
-            return false;
+            if ((focusedTabHwnd != 0 && tabHwnd == focusedTabHwnd)
+                || (focusedDefViewHwnd != 0 && viewHwnd == focusedDefViewHwnd))
+            {
+                return 3;
+            }
+
+            if (visibleTabHwnd != 0 && tabHwnd == visibleTabHwnd)
+            {
+                return 2;
+            }
+
+            if (viewHwnd != 0 && NativeMethods.IsWindowVisible(viewHwnd))
+            {
+                return 1;
+            }
+
+            return 0;
         }
         finally
         {
-            SafeReleaseCom(view);
-            SafeReleaseCom(sbObj);
+            // Do not FinalReleaseComObject here because QueryService may return a shared RCW
+            // that BindBrowserObject will immediately acquire and own until ReleaseSession().
+            _ = view;
         }
     }
 

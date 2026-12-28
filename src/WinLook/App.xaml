@@ -8,6 +8,22 @@
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="ScrollBarTrackFill" Color="#14FFFFFF" />
+                    <SolidColorBrush x:Key="ScrollBarTrackFillPointerOver" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="ScrollBarThumbFill" Color="#55FFFFFF" />
+                    <SolidColorBrush x:Key="ScrollBarThumbFillPointerOver" Color="#7AFFFFFF" />
+                    <SolidColorBrush x:Key="ScrollBarThumbFillPressed" Color="#99FFFFFF" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="ScrollBarTrackFill" Color="#10000000" />
+                    <SolidColorBrush x:Key="ScrollBarTrackFillPointerOver" Color="#1A000000" />
+                    <SolidColorBrush x:Key="ScrollBarThumbFill" Color="#4D000000" />
+                    <SolidColorBrush x:Key="ScrollBarThumbFillPointerOver" Color="#73000000" />
+                    <SolidColorBrush x:Key="ScrollBarThumbFillPressed" Color="#99000000" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>
     </Application.Resources>
 </Application>

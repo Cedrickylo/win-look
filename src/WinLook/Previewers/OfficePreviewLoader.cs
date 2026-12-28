@@ -15,8 +15,9 @@ namespace WinLook.Previewers;
 public static partial class OfficePreviewLoader
 {
     private const int MaxPreviewChars = 120_000;
-    private const int MaxSheetRows = 120;
+    private const int MaxSheetRows = 500;
     private const int MaxSheetCols = 26;
+    private const int FallbackBlocksPerWordPage = 32;
 
     private static readonly HashSet<string> SupportedEmbeddedImageExts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -168,59 +169,237 @@ public static partial class OfficePreviewLoader
         string? title,
         string? author,
         string? lastModBy,
-        int? pages,
+        int? pagesProp,
         int? words,
         bool hasShellHandler,
         CancellationToken ct)
     {
-        var sb = new StringBuilder();
-        bool truncated = false;
-        var entry = zip.GetEntry("word/document.xml");
+        var relMap = ReadWordRelationships(zip, "word/_rels/document.xml.rels");
+        var pages = new List<WordPageInfo>();
+        var currentBlocks = new List<WordBlockInfo>();
+        int totalImages = 0;
+        bool hasExplicitPageBreaks = false;
+
+        var entry = FindZipEntryIgnoreCase(zip, "word/document.xml");
         if (entry is not null)
         {
             using var stream = entry.Open();
             var doc = XDocument.Load(stream);
             XNamespace w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+            XNamespace a = "http://schemas.openxmlformats.org/drawingml/2006/main";
+            XNamespace r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+            XNamespace v = "urn:schemas-microsoft-com:vml";
 
-            foreach (var para in doc.Descendants(w + "p"))
+            var body = doc.Root?.Element(w + "body");
+            if (body is not null)
             {
-                ct.ThrowIfCancellationRequested();
-                string line = string.Concat(para.Descendants(w + "t").Select(t => t.Value));
-                if (!string.IsNullOrWhiteSpace(line) || sb.Length > 0)
+                void FlushPage()
                 {
-                    sb.AppendLine(line);
+                    if (currentBlocks.Count > 0)
+                    {
+                        pages.Add(new WordPageInfo(pages.Count + 1, currentBlocks.ToList()));
+                        currentBlocks.Clear();
+                    }
                 }
-                if (sb.Length >= MaxPreviewChars)
+
+                foreach (var child in body.Elements())
                 {
-                    truncated = true;
-                    break;
+                    ct.ThrowIfCancellationRequested();
+
+                    if (child.Name == w + "p")
+                    {
+                        string? styleVal = child.Element(w + "pPr")?.Element(w + "pStyle")?.Attribute(w + "val")?.Value;
+                        var kind = ClassifyWordParagraphStyle(styleVal);
+
+                        var textBuilder = new StringBuilder();
+                        bool brokeMidParagraph = false;
+
+                        foreach (var node in child.Descendants())
+                        {
+                            if (node.Name == w + "lastRenderedPageBreak"
+                                || (node.Name == w + "br" && string.Equals(node.Attribute(w + "type")?.Value, "page", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                hasExplicitPageBreaks = true;
+                                string beforeText = textBuilder.ToString().Trim();
+                                if (!string.IsNullOrEmpty(beforeText))
+                                {
+                                    currentBlocks.Add(new WordBlockInfo(kind, beforeText));
+                                    textBuilder.Clear();
+                                }
+                                FlushPage();
+                                brokeMidParagraph = true;
+                            }
+                            else if (node.Name == w + "t")
+                            {
+                                textBuilder.Append(node.Value);
+                            }
+                            else if (node.Name == w + "tab")
+                            {
+                                textBuilder.Append("    ");
+                            }
+                            else if (node.Name == w + "br" && node.Attribute(w + "type") is null)
+                            {
+                                textBuilder.Append('\n');
+                            }
+                            else if (node.Name == a + "blip")
+                            {
+                                string? relId = node.Attribute(r + "embed")?.Value;
+                                if (TryResolveWordMedia(zip, relMap, relId, out string? mediaPath))
+                                {
+                                    string preImgText = textBuilder.ToString().Trim();
+                                    if (!string.IsNullOrEmpty(preImgText))
+                                    {
+                                        currentBlocks.Add(new WordBlockInfo(kind, preImgText));
+                                        textBuilder.Clear();
+                                    }
+                                    currentBlocks.Add(new WordBlockInfo(WordBlockKind.Image, string.Empty, MediaEntryPath: mediaPath));
+                                    totalImages++;
+                                }
+                            }
+                            else if (node.Name == v + "imagedata")
+                            {
+                                string? relId = node.Attribute(r + "id")?.Value;
+                                if (TryResolveWordMedia(zip, relMap, relId, out string? mediaPath))
+                                {
+                                    currentBlocks.Add(new WordBlockInfo(WordBlockKind.Image, string.Empty, MediaEntryPath: mediaPath));
+                                    totalImages++;
+                                }
+                            }
+                        }
+
+                        string remaining = textBuilder.ToString().Trim();
+                        if (!string.IsNullOrEmpty(remaining))
+                        {
+                            currentBlocks.Add(new WordBlockInfo(kind, remaining));
+                        }
+
+                        // Soft fallback pagination only when the document has no Word-saved page breaks at all.
+                        if (!hasExplicitPageBreaks && !brokeMidParagraph && currentBlocks.Count >= FallbackBlocksPerWordPage)
+                        {
+                            FlushPage();
+                        }
+                    }
+                    else if (child.Name == w + "tbl")
+                    {
+                        foreach (var tr in child.Elements(w + "tr").Take(80))
+                        {
+                            var cells = tr.Elements(w + "tc")
+                                .Select(tc => string.Concat(tc.Descendants(w + "t").Select(t => t.Value)).Trim())
+                                .ToList();
+
+                            if (cells.Any(c => !string.IsNullOrEmpty(c)))
+                            {
+                                currentBlocks.Add(new WordBlockInfo(
+                                    WordBlockKind.TableRow,
+                                    string.Join("  |  ", cells),
+                                    TableCells: cells));
+                            }
+
+                            if (!hasExplicitPageBreaks && currentBlocks.Count >= FallbackBlocksPerWordPage)
+                            {
+                                FlushPage();
+                            }
+                        }
+                    }
+
+                    if (pages.Count >= 100) break;
                 }
+
+                FlushPage();
             }
         }
 
-        var mediaPaths = zip.Entries
-            .Where(e => e.FullName.StartsWith("word/media/", StringComparison.OrdinalIgnoreCase)
-                     && SupportedEmbeddedImageExts.Contains(Path.GetExtension(e.FullName)))
-            .OrderBy(e => e.FullName, StringComparer.OrdinalIgnoreCase)
-            .Select(e => e.FullName)
-            .Take(8)
-            .ToList();
+        if (pages.Count == 0)
+        {
+            pages.Add(new WordPageInfo(1, new WordBlockInfo[] { new(WordBlockKind.Paragraph, "(Empty document)") }));
+        }
 
-        var parts = new List<string>();
-        if (pages is > 0) parts.Add($"{pages} {(pages == 1 ? "page" : "pages")}");
+        int displayPageCount = pages.Count;
+        var parts = new List<string> { $"{displayPageCount} {(displayPageCount == 1 ? "page" : "pages")}" };
         if (words is > 0) parts.Add($"{words:N0} words");
-        if (mediaPaths.Count > 0) parts.Add($"{mediaPaths.Count} {(mediaPaths.Count == 1 ? "image" : "images")}");
+        if (totalImages > 0) parts.Add($"{totalImages} {(totalImages == 1 ? "image" : "images")}");
 
         return new OfficeDocumentData(
             DocumentKind: "Word Document",
             Title: title,
             Author: author,
             LastModifiedBy: lastModBy,
-            UnitCountLabel: parts.Count > 0 ? string.Join(" · ", parts) : null,
-            PreviewText: sb.ToString().Trim(),
-            IsTruncated: truncated,
+            UnitCountLabel: string.Join(" · ", parts),
+            PreviewText: string.Empty,
+            IsTruncated: pages.Count >= 100,
             CanUseShellPreviewHandler: hasShellHandler,
-            EmbeddedImagePaths: mediaPaths);
+            WordPages: pages);
+    }
+
+    private static WordBlockKind ClassifyWordParagraphStyle(string? styleVal)
+    {
+        if (string.IsNullOrWhiteSpace(styleVal)) return WordBlockKind.Paragraph;
+        if (styleVal.Equals("Title", StringComparison.OrdinalIgnoreCase)
+            || styleVal.StartsWith("Heading1", StringComparison.OrdinalIgnoreCase)
+            || styleVal.Equals("Heading 1", StringComparison.OrdinalIgnoreCase))
+            return WordBlockKind.Heading1;
+        if (styleVal.Equals("Subtitle", StringComparison.OrdinalIgnoreCase)
+            || styleVal.StartsWith("Heading2", StringComparison.OrdinalIgnoreCase)
+            || styleVal.Equals("Heading 2", StringComparison.OrdinalIgnoreCase))
+            return WordBlockKind.Heading2;
+        if (styleVal.StartsWith("Heading", StringComparison.OrdinalIgnoreCase))
+            return WordBlockKind.Heading3;
+        return WordBlockKind.Paragraph;
+    }
+
+    private static bool TryResolveWordMedia(
+        ZipArchive zip,
+        Dictionary<string, string> relMap,
+        string? relId,
+        out string? mediaPath)
+    {
+        mediaPath = null;
+        if (string.IsNullOrEmpty(relId) || !relMap.TryGetValue(relId, out string? target))
+        {
+            return false;
+        }
+        if (!SupportedEmbeddedImageExts.Contains(Path.GetExtension(target)))
+        {
+            return false;
+        }
+        var found = FindZipEntryIgnoreCase(zip, target);
+        if (found is null) return false;
+        mediaPath = found.FullName;
+        return true;
+    }
+
+    private static Dictionary<string, string> ReadWordRelationships(ZipArchive zip, string relsPath)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        var entry = FindZipEntryIgnoreCase(zip, relsPath);
+        if (entry is null) return map;
+
+        try
+        {
+            using var stream = entry.Open();
+            var doc = XDocument.Load(stream);
+            var ns = doc.Root?.GetDefaultNamespace() ?? XNamespace.None;
+
+            foreach (var rel in doc.Descendants(ns + "Relationship"))
+            {
+                string? id = rel.Attribute("Id")?.Value;
+                string? target = rel.Attribute("Target")?.Value;
+                if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(target)) continue;
+
+                string normalized = target.Replace('\\', '/').TrimStart('/');
+                if (!normalized.StartsWith("word/", StringComparison.OrdinalIgnoreCase))
+                {
+                    normalized = "word/" + normalized;
+                }
+                map[id] = normalized;
+            }
+        }
+        catch
+        {
+            // Ignore malformed rels.
+        }
+
+        return map;
     }
 
     private static OfficeDocumentData ReadXlsx(
@@ -382,18 +561,28 @@ public static partial class OfficePreviewLoader
         }
 
         int colCount = Math.Clamp(maxCol, 1, MaxSheetCols);
+        var colWidths = new int[colCount];
+        for (int c = 0; c < colCount; c++) colWidths[c] = 88;
+
         var rows = new List<string[]>(rawRows.Count);
-        foreach (var dict in rawRows)
+        for (int rIdx = 0; rIdx < rawRows.Count; rIdx++)
         {
+            var dict = rawRows[rIdx];
             var arr = new string[colCount];
             for (int c = 0; c < colCount; c++)
             {
-                arr[c] = dict.TryGetValue(c, out string? v) ? v : string.Empty;
+                string val = dict.TryGetValue(c, out string? v) ? v : string.Empty;
+                arr[c] = val;
+                if (rIdx < 40 && val.Length > 0)
+                {
+                    int est = Math.Clamp(val.Length * 8 + 20, 88, 240);
+                    if (est > colWidths[c]) colWidths[c] = est;
+                }
             }
             rows.Add(arr);
         }
 
-        return new SpreadsheetSheetData(sheetName, colCount, rows.Count, truncated, rows);
+        return new SpreadsheetSheetData(sheetName, colCount, rows.Count, truncated, colWidths, rows);
     }
 
     private static int ParseColumnIndex(string cellRef)

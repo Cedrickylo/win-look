@@ -349,8 +349,118 @@
                     Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
             </Grid>
 
-            <!-- 6b. Visual PowerPoint Slide Deck Panel (when native Office handler declines e.g. Mark-of-the-Web) -->
-            <Grid x:Name="SlideDeckPanel" Visibility="Collapsed" PointerWheelChanged="SlideDeckPanel_PointerWheelChanged">
+            <!-- 6b-word. Native Word Pages Mode Panel (.docx/.docm — crisp pages, smooth GPU images) -->
+            <Grid x:Name="WordDocumentPanel" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <Border
+                    Grid.Row="0"
+                    Padding="14,6"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,0,0,1"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="WordHeaderMetaText"
+                            Grid.Column="0"
+                            FontSize="12"
+                            VerticalAlignment="Center"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            TextTrimming="CharacterEllipsis" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <Button
+                                x:Name="WordThemeToggleButton"
+                                Padding="8,3"
+                                ToolTipService.ToolTip="Toggle Light / Dark page background"
+                                Click="DocCanvasThemeToggle_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="5">
+                                    <FontIcon x:Name="WordThemeToggleIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE706;" FontSize="12" />
+                                    <TextBlock x:Name="WordThemeToggleLabel" Text="Light Page" FontSize="11.5" />
+                                </StackPanel>
+                            </Button>
+                            <Button
+                                x:Name="WordNativeButton"
+                                Content="Native Word"
+                                FontSize="11.5"
+                                Padding="10,3"
+                                Visibility="Collapsed"
+                                Click="UseShellPreviewButton_Click" />
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <ScrollViewer
+                    x:Name="WordPageScrollViewer"
+                    Grid.Row="1"
+                    Padding="20,16"
+                    HorizontalScrollBarVisibility="Auto"
+                    VerticalScrollBarVisibility="Auto"
+                    ZoomMode="Enabled"
+                    MinZoomFactor="0.5"
+                    MaxZoomFactor="3.0">
+                    <Border
+                        x:Name="WordPageCardBorder"
+                        MaxWidth="780"
+                        MinWidth="520"
+                        MinHeight="520"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Top"
+                        CornerRadius="4"
+                        BorderThickness="1"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        Padding="32,28">
+                        <StackPanel x:Name="WordPageContentStack" Spacing="12" />
+                    </Border>
+                </ScrollViewer>
+
+                <Border
+                    Grid.Row="2"
+                    Padding="12,6"
+                    BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                    BorderThickness="0,1,0,0"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
+                        <Button
+                            x:Name="WordPrevButton"
+                            Padding="8,4"
+                            Click="WordPrevButton_Click"
+                            ToolTipService.ToolTip="Previous page (Page Up)">
+                            <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE76B;" FontSize="12" />
+                        </Button>
+                        <TextBlock
+                            x:Name="WordPageIndicator"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            MinWidth="96"
+                            TextAlignment="Center"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <Button
+                            x:Name="WordNextButton"
+                            Padding="8,4"
+                            Click="WordNextButton_Click"
+                            ToolTipService.ToolTip="Next page (Page Down)">
+                            <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE76C;" FontSize="12" />
+                        </Button>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- 6b. Visual PowerPoint Slide Deck Panel (supports mouse wheel + touch swipe up/down) -->
+            <Grid
+                x:Name="SlideDeckPanel"
+                Visibility="Collapsed"
+                ManipulationMode="TranslateY, System"
+                ManipulationCompleted="SlideDeckPanel_ManipulationCompleted"
+                PointerWheelChanged="SlideDeckPanel_PointerWheelChanged">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
@@ -453,7 +563,7 @@
                 </Border>
             </Grid>
 
-            <!-- 6c. Spreadsheet Grid Panel (clean table fallback for .xlsx/.xlsm) -->
+            <!-- 6c. Virtualized Spreadsheet Grid Panel (.xlsx/.xlsm — crash-proof, instant, sheet tabs) -->
             <Grid x:Name="SpreadsheetPanel" Visibility="Collapsed">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
@@ -462,27 +572,77 @@
                 </Grid.RowDefinitions>
 
                 <Border
-                    x:Name="SpreadsheetNoticeBanner"
                     Grid.Row="0"
-                    Visibility="Collapsed"
                     Padding="12,6"
                     BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
                     BorderThickness="0,0,0,1"
                     Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
-                    <TextBlock
-                        x:Name="SpreadsheetNoticeText"
-                        FontSize="11.5"
-                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                        TextTrimming="CharacterEllipsis" />
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="SpreadsheetHeaderText"
+                            Grid.Column="0"
+                            FontSize="12"
+                            VerticalAlignment="Center"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            TextTrimming="CharacterEllipsis" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <Button
+                                x:Name="ExcelThemeToggleButton"
+                                Padding="8,3"
+                                ToolTipService.ToolTip="Toggle Light / Dark sheet background"
+                                Click="DocCanvasThemeToggle_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="5">
+                                    <FontIcon x:Name="ExcelThemeToggleIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE706;" FontSize="12" />
+                                    <TextBlock x:Name="ExcelThemeToggleLabel" Text="Light Sheet" FontSize="11.5" />
+                                </StackPanel>
+                            </Button>
+                            <Button
+                                x:Name="ExcelNativeButton"
+                                Content="Native Excel"
+                                FontSize="11.5"
+                                Padding="10,3"
+                                Visibility="Collapsed"
+                                Click="UseShellPreviewButton_Click" />
+                        </StackPanel>
+                    </Grid>
                 </Border>
 
-                <ScrollViewer
+                <!-- UI-Virtualized Spreadsheet ListView with native horizontal + vertical scrolling -->
+                <ListView
+                    x:Name="SpreadsheetListView"
                     Grid.Row="1"
-                    Padding="12"
-                    HorizontalScrollBarVisibility="Auto"
-                    VerticalScrollBarVisibility="Auto">
-                    <Grid x:Name="SpreadsheetGridHost" />
-                </ScrollViewer>
+                    SelectionMode="None"
+                    IsItemClickEnabled="False"
+                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                    ScrollViewer.HorizontalScrollMode="Auto"
+                    ScrollViewer.VerticalScrollBarVisibility="Auto"
+                    ScrollViewer.VerticalScrollMode="Auto"
+                    ContainerContentChanging="SpreadsheetListView_ContainerContentChanging">
+                    <ListView.Header>
+                        <StackPanel
+                            x:Name="SpreadsheetHeaderRow"
+                            Orientation="Horizontal" />
+                    </ListView.Header>
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="MinHeight" Value="28" />
+                            <Setter Property="MinWidth" Value="0" />
+                            <Setter Property="Padding" Value="0" />
+                            <Setter Property="Margin" Value="0" />
+                            <Setter Property="HorizontalContentAlignment" Value="Left" />
+                            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Orientation="Horizontal" />
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
 
                 <Border
                     Grid.Row="2"

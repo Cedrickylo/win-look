@@ -19,6 +19,12 @@ public partial class App : Application
     {
         InitializeComponent();
         UnhandledException += OnUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => LogCrash("AppDomain", e.ExceptionObject as Exception);
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            LogCrash("TaskScheduler", e.Exception);
+            e.SetObserved();
+        };
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
@@ -68,7 +74,24 @@ public partial class App : Application
 
     private void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
     {
+        LogCrash("XamlUnhandled", e.Exception);
         // Keep tray utility resilient against malformed files or transient shell COM errors.
         e.Handled = true;
+    }
+
+    private static void LogCrash(string source, Exception? ex)
+    {
+        if (ex is null) return;
+        try
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinLook");
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, "crash.log");
+            File.AppendAllText(path, $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}] {source}: {ex}\n\n");
+        }
+        catch
+        {
+            // Never throw from crash logger.
+        }
     }
 }

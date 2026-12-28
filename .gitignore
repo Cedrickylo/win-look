@@ -70,3 +70,6 @@ $RECYCLE.BIN/
 *.bak
 *.log
 *.cache
+
+publish/
+dist/

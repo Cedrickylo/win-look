@@ -548,6 +548,13 @@ internal static unsafe partial class NativeMethods
     [DllImport("uxtheme.dll", EntryPoint = "#136", SetLastError = true)]
     internal static extern void FlushMenuThemes();
 
+    [LibraryImport("uxtheme.dll", StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial int SetWindowTheme(nint hwnd, string? pszSubAppName, string? pszSubIdList);
+
+    internal const int WM_LBUTTONDOWN = 0x0201;
+    internal const uint MI_WP_SIGNATURE = 0xFF515700;
+    internal const uint MI_WP_SIGNATURE_MASK = 0xFFFFFF00;
+
     // ---- Shell File Info, Icons, OpenWith, Assoc ----
     internal const uint SHGFI_ICON = 0x000000100;
     internal const uint SHGFI_TYPENAME = 0x000000400;

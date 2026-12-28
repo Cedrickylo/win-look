@@ -27,6 +27,8 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
     private IPreviewHandler? _handler;
     private IStream? _comStream;
     private IShellItem? _shellItem;
+    private int _lastWidth;
+    private int _lastHeight;
 
     // Scoped low-level mouse wheel clamp active ONLY while hosting PowerPoint IPreviewHandler.
     // Queries PowerPoint's live NUIScrollbar via GetScrollInfo(SB_CTL) for exact, zero-drift
@@ -35,6 +37,8 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
     private nint _mouseHookHandle;
     private nint _pptScrollbarHwnd;
     private bool _isPowerPointHost;
+    private bool _touchSwipeTracking;
+    private NativeMethods.POINT _touchSwipeStart;
 
     public bool IsActive => _handler is not null && _hostHwnd != 0;
     public nint HostHwnd => _hostHwnd;
@@ -134,8 +138,6 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
             var bounds = getScreenBounds();
             if (TryAttachCore(ownerHwnd, filePath, bounds, isTopMost, isDarkTheme, out int failHr))
             {
-                // Nudge SetRect shortly after DoPreview so Excel's EXCEL7/EXCEL9 child finishes sizing cleanly.
-                _ = RefreshRectDelayedAsync(getScreenBounds, isTopMost, ct);
                 return true;
             }
 
@@ -158,21 +160,6 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
         }
 
         return false;
-    }
-
-    private async Task RefreshRectDelayedAsync(Func<NativeMethods.RECT> getScreenBounds, bool isTopMost, CancellationToken ct)
-    {
-        try
-        {
-            await Task.Delay(180, ct);
-            if (!ct.IsCancellationRequested && IsActive)
-            {
-                UpdateBounds(getScreenBounds(), isTopMost);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
     }
 
     private unsafe bool TryAttachCore(
@@ -248,6 +235,7 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
             NativeMethods.DwmSetWindowAttribute(_hostHwnd, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(int));
             int darkAttr = isDarkTheme ? 1 : 0;
             NativeMethods.DwmSetWindowAttribute(_hostHwnd, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, &darkAttr, sizeof(int));
+            NativeMethods.SetWindowTheme(_hostHwnd, isDarkTheme ? "DarkMode_Explorer" : "Explorer", null);
 
             if (comObj is IPreviewHandlerVisuals visuals)
             {
@@ -309,6 +297,10 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
             try { handler.SetRect(localRect); } catch { }
 
             _handler = handler;
+            _lastWidth = width;
+            _lastHeight = height;
+
+            ApplyChildScrollbarThemes(isDarkTheme);
 
             if (ext.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
                 || ext.Equals(".ppt", StringComparison.OrdinalIgnoreCase)
@@ -417,6 +409,7 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
 
         int width = Math.Max(1, screenBounds.Width);
         int height = Math.Max(1, screenBounds.Height);
+        bool sizeChanged = width != _lastWidth || height != _lastHeight;
 
         NativeMethods.SetWindowPos(
             _hostHwnd,
@@ -425,16 +418,23 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
             screenBounds.Top,
             width,
             height,
-            NativeMethods.SWP_NOACTIVATE);
+            NativeMethods.SWP_NOACTIVATE | (sizeChanged ? 0u : NativeMethods.SWP_NOSIZE));
 
-        var localRect = new NativeMethods.RECT { Left = 0, Top = 0, Right = width, Bottom = height };
-        try
+        // Only invoke out-of-process COM SetRect when dimensions actually changed;
+        // avoids RPC re-entrancy crashes in EXCEL.EXE during moves/focus transitions.
+        if (sizeChanged)
         {
-            _handler.SetRect(localRect);
-        }
-        catch
-        {
-            // Ignore transient resize errors from out-of-proc Office handlers.
+            _lastWidth = width;
+            _lastHeight = height;
+            var localRect = new NativeMethods.RECT { Left = 0, Top = 0, Right = width, Bottom = height };
+            try
+            {
+                _handler.SetRect(localRect);
+            }
+            catch
+            {
+                // Ignore transient resize errors from out-of-proc Office handlers.
+            }
         }
     }
 
@@ -449,11 +449,43 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
     }
 
+    public void ApplyTheme(bool isDarkTheme)
+    {
+        if (_hostHwnd == 0) return;
+        ApplyHostThemeUnsafe(isDarkTheme);
+        ApplyChildScrollbarThemes(isDarkTheme);
+    }
+
+    private unsafe void ApplyHostThemeUnsafe(bool isDarkTheme)
+    {
+        int darkAttr = isDarkTheme ? 1 : 0;
+        NativeMethods.DwmSetWindowAttribute(_hostHwnd, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, &darkAttr, sizeof(int));
+        NativeMethods.SetWindowTheme(_hostHwnd, isDarkTheme ? "DarkMode_Explorer" : "Explorer", null);
+    }
+
+    private void ApplyChildScrollbarThemes(bool isDarkTheme)
+    {
+        if (_hostHwnd == 0) return;
+        string theme = isDarkTheme ? "DarkMode_Explorer" : "Explorer";
+        NativeMethods.EnumChildWindows(_hostHwnd, (h, _) =>
+        {
+            string cls = NativeMethods.GetWindowClassName(h);
+            if (cls.Contains("Scroll", StringComparison.OrdinalIgnoreCase))
+            {
+                NativeMethods.SetWindowTheme(h, theme, null);
+            }
+            return true;
+        }, 0);
+    }
+
     public void Unload()
     {
         UninstallMouseWheelClampHook();
         _isPowerPointHost = false;
         _pptScrollbarHwnd = 0;
+        _touchSwipeTracking = false;
+        _lastWidth = 0;
+        _lastHeight = 0;
 
         if (_handler is not null)
         {
@@ -549,38 +581,64 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
 
     private unsafe nint MouseWheelHookCallback(int nCode, nint wParam, nint lParam)
     {
-        if (nCode >= 0 && (int)wParam == NativeMethods.WM_MOUSEWHEEL && _hostHwnd != 0 && _isPowerPointHost)
+        if (nCode >= 0 && _hostHwnd != 0 && _isPowerPointHost)
         {
+            int msg = (int)wParam;
             var info = (NativeMethods.MSLLHOOKSTRUCT*)lParam;
-            nint targetHwnd = NativeMethods.WindowFromPoint(info->pt);
 
-            if (targetHwnd != 0 && ContainsWindow(targetHwnd))
+            if (msg == NativeMethods.WM_MOUSEWHEEL)
             {
-                nint sbHwnd = FindPowerPointScrollbarHwnd();
-                if (sbHwnd != 0)
+                nint targetHwnd = NativeMethods.WindowFromPoint(info->pt);
+                if (targetHwnd != 0 && ContainsWindow(targetHwnd))
                 {
-                    var si = new NativeMethods.SCROLLINFO
+                    if (TryGetPowerPointScrollState(out nint _, out int minPos, out int maxPos, out int curPos))
                     {
-                        cbSize = (uint)Marshal.SizeOf<NativeMethods.SCROLLINFO>(),
-                        fMask = NativeMethods.SIF_RANGE | NativeMethods.SIF_PAGE | NativeMethods.SIF_POS,
-                    };
-
-                    if (NativeMethods.GetScrollInfo(sbHwnd, NativeMethods.SB_CTL, ref si) && si.nMax > si.nMin)
-                    {
-                        int lastPos = si.nPage > 0
-                            ? Math.Max(si.nMin, si.nMax - (int)si.nPage + 1)
-                            : si.nMax;
-
                         short wheelDelta = unchecked((short)((info->mouseData >> 16) & 0xFFFF));
 
-                        if (wheelDelta > 0 && si.nPos <= si.nMin)
-                        {
-                            return 1;
-                        }
+                        // Stop strictly at real Slide 1 when scrolling up, and real Last Slide when scrolling down.
+                        if (wheelDelta > 0 && curPos <= minPos) return 1;
+                        if (wheelDelta < 0 && curPos >= maxPos) return 1;
+                    }
+                }
+            }
+            else if (msg == NativeMethods.WM_LBUTTONDOWN)
+            {
+                bool isTouch = ((uint)info->dwExtraInfo & NativeMethods.MI_WP_SIGNATURE_MASK) == NativeMethods.MI_WP_SIGNATURE;
+                if (isTouch)
+                {
+                    nint targetHwnd = NativeMethods.WindowFromPoint(info->pt);
+                    if (targetHwnd != 0 && ContainsWindow(targetHwnd))
+                    {
+                        _touchSwipeTracking = true;
+                        _touchSwipeStart = info->pt;
+                    }
+                }
+            }
+            else if (msg == NativeMethods.WM_LBUTTONUP && _touchSwipeTracking)
+            {
+                _touchSwipeTracking = false;
+                int dx = info->pt.X - _touchSwipeStart.X;
+                int dy = info->pt.Y - _touchSwipeStart.Y;
 
-                        if (wheelDelta < 0 && si.nPos >= lastPos)
+                // Vertical touch swipe: swipe UP = next slide, swipe DOWN = previous slide (clamped at bounds).
+                if (Math.Abs(dy) >= 45 && Math.Abs(dy) > Math.Abs(dx) * 1.25)
+                {
+                    if (TryGetPowerPointScrollState(out nint sbHwnd, out int minPos, out int maxPos, out int curPos))
+                    {
+                        nint slideChild = FindPowerPointSlideChildHwnd();
+                        nint dispatchHwnd = slideChild != 0 ? slideChild : sbHwnd;
+
+                        if (dy < 0 && curPos < maxPos)
                         {
-                            return 1;
+                            // Swipe up -> next slide
+                            nint wheelWParam = unchecked((nint)((short)-120 << 16));
+                            NativeMethods.PostMessageW(dispatchHwnd, NativeMethods.WM_MOUSEWHEEL, wheelWParam, 0);
+                        }
+                        else if (dy > 0 && curPos > minPos)
+                        {
+                            // Swipe down -> previous slide
+                            nint wheelWParam = (nint)(120 << 16);
+                            NativeMethods.PostMessageW(dispatchHwnd, NativeMethods.WM_MOUSEWHEEL, wheelWParam, 0);
                         }
                     }
                 }
@@ -588,6 +646,45 @@ internal sealed class ShellPreviewHandlerHost : IDisposable
         }
 
         return NativeMethods.CallNextHookEx(_mouseHookHandle, nCode, wParam, lParam);
+    }
+
+    private bool TryGetPowerPointScrollState(out nint sbHwnd, out int minPos, out int lastPos, out int curPos)
+    {
+        minPos = lastPos = curPos = 0;
+        sbHwnd = FindPowerPointScrollbarHwnd();
+        if (sbHwnd == 0) return false;
+
+        var si = new NativeMethods.SCROLLINFO
+        {
+            cbSize = (uint)Marshal.SizeOf<NativeMethods.SCROLLINFO>(),
+            fMask = NativeMethods.SIF_RANGE | NativeMethods.SIF_PAGE | NativeMethods.SIF_POS,
+        };
+
+        if (!NativeMethods.GetScrollInfo(sbHwnd, NativeMethods.SB_CTL, ref si) || si.nMax <= si.nMin)
+        {
+            return false;
+        }
+
+        minPos = si.nMin;
+        lastPos = si.nPage > 0 ? Math.Max(si.nMin, si.nMax - (int)si.nPage + 1) : si.nMax;
+        curPos = si.nPos;
+        return true;
+    }
+
+    private nint FindPowerPointSlideChildHwnd()
+    {
+        if (_hostHwnd == 0) return 0;
+        nint found = 0;
+        NativeMethods.EnumChildWindows(_hostHwnd, (h, _) =>
+        {
+            if (NativeMethods.GetWindowClassName(h).Equals("childClass", StringComparison.Ordinal))
+            {
+                found = h;
+                return false;
+            }
+            return true;
+        }, 0);
+        return found;
     }
 
     private static void SafeReleaseCom(object? obj)

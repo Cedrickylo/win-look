@@ -55,8 +55,11 @@ public sealed partial class PreviewWindow : Window
     private FileDetailsInfo? _currentDetails;
     private IReadOnlyList<PptSlideInfo>? _currentSlides;
     private int _currentSlideIndex;
+    private IReadOnlyList<WordPageInfo>? _currentWordPages;
+    private int _currentWordPageIndex;
     private IReadOnlyList<SpreadsheetSheetData>? _currentSheets;
     private int _currentSheetIndex;
+    private SpreadsheetSheetData? _activeSpreadsheetSheet;
     private double _currentDpiScale = 1.0;
     private bool _xamlRootHooked;
     private bool _isVisible;
@@ -65,6 +68,7 @@ public sealed partial class PreviewWindow : Window
     private bool _autoPlayMedia;
     private bool _suppressFocusLostClose;
     private bool _isDarkTheme;
+    private ElementTheme? _docCanvasThemeOverride;
     private bool _isClosing;
     private bool _allowRealClose;
 
@@ -374,8 +378,10 @@ public sealed partial class PreviewWindow : Window
 
         if (_shellPreviewHost is { IsActive: true, HostHwnd: not 0 } host)
         {
-            NativeMethods.DwmSetWindowAttribute(host.HostHwnd, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, &darkAttr, sizeof(int));
+            host.ApplyTheme(isDark);
         }
+
+        ApplyDocCanvasThemeVisuals();
 
         // Respect Windows "Transparency effects" setting (both Personalize\EnableTransparency and UISettings.AdvancedEffectsEnabled).
         bool transparencyOn = ReadWindowsTransparencyEnabled();
@@ -1029,14 +1035,64 @@ public sealed partial class PreviewWindow : Window
     private async Task LoadOfficeAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
     {
         string ext = Path.GetExtension(filePath).ToLowerInvariant();
-        bool shellHandlerAttempted = false;
 
-        // 1. Primary: Native Windows Shell IPreviewHandler (Microsoft Word / Excel / PowerPoint previewer)
-        //    renders full visual documents, images, slides, and spreadsheets inside a framed inset card.
+        // 1. Word (.docx/.docm): render natively in true Pages Mode with smooth WIC-decoded images
+        //    (avoids WINWORD.EXE previewer's choppy continuous/Web scroll mode; Native Word toggle remains available).
+        if (ext is ".docx" or ".docm")
+        {
+            var data = await OfficePreviewLoader.LoadAsync(filePath, ct);
+            ct.ThrowIfCancellationRequested();
+
+            if (data.WordPages is { Count: > 0 } wordPages)
+            {
+                _currentWordPages = wordPages;
+                _currentWordPageIndex = 0;
+                ShowOnlyPanel(WordDocumentPanel);
+
+                var metaParts = new List<string>();
+                if (!string.IsNullOrWhiteSpace(data.Title)) metaParts.Add(data.Title);
+                if (!string.IsNullOrWhiteSpace(data.Author)) metaParts.Add(data.Author);
+                if (!string.IsNullOrWhiteSpace(data.UnitCountLabel)) metaParts.Add(data.UnitCountLabel);
+                WordHeaderMetaText.Text = metaParts.Count > 0 ? string.Join(" · ", metaParts) : "Word Document (Pages Mode)";
+                WordNativeButton.Visibility = data.CanUseShellPreviewHandler ? Visibility.Visible : Visibility.Collapsed;
+                ApplyDocCanvasThemeVisuals();
+
+                await RenderCurrentWordPageAsync(filePath, details, ct);
+                return;
+            }
+        }
+
+        // 2. Excel (.xlsx/.xlsm): render in UI-virtualized native Spreadsheet Grid (instant, crash-proof,
+        //    sheet tabs; Native Excel toggle remains available for full charts/formatting).
+        if (ext is ".xlsx" or ".xlsm")
+        {
+            var data = await OfficePreviewLoader.LoadAsync(filePath, ct);
+            ct.ThrowIfCancellationRequested();
+
+            if (data.Sheets is { Count: > 0 } sheets)
+            {
+                _currentSheets = sheets;
+                _currentSheetIndex = 0;
+                ShowOnlyPanel(SpreadsheetPanel);
+
+                var metaParts = new List<string> { data.DocumentKind };
+                if (!string.IsNullOrWhiteSpace(data.Author)) metaParts.Add(data.Author);
+                if (!string.IsNullOrWhiteSpace(data.UnitCountLabel)) metaParts.Add(data.UnitCountLabel);
+                SpreadsheetHeaderText.Text = string.Join(" · ", metaParts);
+                ExcelNativeButton.Visibility = data.CanUseShellPreviewHandler ? Visibility.Visible : Visibility.Collapsed;
+                ApplyDocCanvasThemeVisuals();
+
+                RenderSpreadsheetTabsAndGrid(details);
+                return;
+            }
+        }
+
+        // 3. PowerPoint (.pptx/.ppt/.pptm/.ppsx) & legacy binary Office (.doc/.xls/.xlsb):
+        //    try native Windows Shell IPreviewHandler first, then rich visual fallback.
+        bool shellHandlerAttempted = false;
         if (ShellPreviewHandlerHost.HasPreviewHandler(ext))
         {
             shellHandlerAttempted = true;
-            // Yield once so titlebar/icon/loading state paints before out-of-proc Office previewer attaches.
             await Task.Yield();
             ct.ThrowIfCancellationRequested();
 
@@ -1047,16 +1103,13 @@ public sealed partial class PreviewWindow : Window
             }
         }
 
-        // 2. OpenXML fallback (when Office isn't installed or Protected View / Mark-of-the-Web blocks Shell preview).
-        if (ext is ".docx" or ".docm" or ".xlsx" or ".xlsm" or ".pptx" or ".pptm" or ".ppsx")
+        if (ext is ".pptx" or ".pptm" or ".ppsx")
         {
             var data = await OfficePreviewLoader.LoadAsync(filePath, ct);
             ct.ThrowIfCancellationRequested();
 
             bool blockedByMotw = shellHandlerAttempted && ShellPreviewHandlerHost.HasMarkOfTheWeb(filePath);
-
-            // Visual Slide Deck viewer for PowerPoint (.pptx/.pptm/.ppsx)
-            if (ext is ".pptx" or ".pptm" or ".ppsx" && data.Slides is { Count: > 0 } slides)
+            if (data.Slides is { Count: > 0 } slides)
             {
                 _currentSlides = slides;
                 _currentSlideIndex = 0;
@@ -1075,53 +1128,204 @@ public sealed partial class PreviewWindow : Window
                 await RenderCurrentSlideAsync(filePath, details, ct);
                 return;
             }
-
-            // Spreadsheet table viewer for Excel (.xlsx/.xlsm)
-            if (ext is ".xlsx" or ".xlsm" && data.Sheets is { Count: > 0 } sheets)
-            {
-                _currentSheets = sheets;
-                _currentSheetIndex = 0;
-                ShowOnlyPanel(SpreadsheetPanel);
-
-                if (blockedByMotw)
-                {
-                    SpreadsheetNoticeText.Text = "Windows Protected View blocked Microsoft Excel preview (downloaded file). Showing spreadsheet table — unblock in Properties for full Excel rendering.";
-                    SpreadsheetNoticeBanner.Visibility = Visibility.Visible;
-                }
-                else
-                {
-                    SpreadsheetNoticeBanner.Visibility = Visibility.Collapsed;
-                }
-
-                RenderSpreadsheetTabsAndGrid(details);
-                return;
-            }
-
-            ShowOnlyPanel(OfficePanel);
-            OfficeTitleText.Text = !string.IsNullOrWhiteSpace(data.Title) ? data.Title : details.FileName;
-
-            var metaParts = new List<string> { data.DocumentKind };
-            if (!string.IsNullOrWhiteSpace(data.Author)) metaParts.Add($"Author: {data.Author}");
-            if (!string.IsNullOrWhiteSpace(data.UnitCountLabel)) metaParts.Add(data.UnitCountLabel);
-            OfficeMetaText.Text = string.Join(" · ", metaParts);
-
-            OfficeContentBox.Text = string.IsNullOrWhiteSpace(data.PreviewText)
-                ? "(No extractable text content in this document.)"
-                : data.IsTruncated
-                    ? data.PreviewText + "\n\n[Preview truncated for responsiveness]"
-                    : data.PreviewText;
-
-            UseShellPreviewButton.Visibility = data.CanUseShellPreviewHandler ? Visibility.Visible : Visibility.Collapsed;
-            UpdateDetailsStrip(details, data.UnitCountLabel ?? data.DocumentKind);
-            return;
         }
 
         await LoadSummaryAsync(filePath, details, ct);
     }
 
+    private async Task RenderCurrentWordPageAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
+    {
+        if (_currentWordPages is null || _currentWordPages.Count == 0) return;
+
+        int idx = Math.Clamp(_currentWordPageIndex, 0, _currentWordPages.Count - 1);
+        _currentWordPageIndex = idx;
+        var page = _currentWordPages[idx];
+
+        WordPageIndicator.Text = $"Page {page.PageNumber} of {_currentWordPages.Count}";
+        WordPrevButton.IsEnabled = idx > 0;
+        WordNextButton.IsEnabled = idx < _currentWordPages.Count - 1;
+        WordPageScrollViewer.ChangeView(0, 0, 1.0f, disableAnimation: true);
+
+        WordPageContentStack.Children.Clear();
+        var (maxW, maxH) = GetViewportPixelBounds();
+        int imgCapW = Math.Min(maxW, 1280);
+        int imgCapH = Math.Min(maxH, 960);
+
+        var borderBrush = Application.Current.Resources.TryGetValue("DividerStrokeColorDefaultBrush", out object? bObj) && bObj is Brush bb
+            ? bb
+            : new SolidColorBrush(Colors.Gray);
+
+        foreach (var block in page.Blocks)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (block.Kind == WordBlockKind.Image && !string.IsNullOrEmpty(block.MediaEntryPath))
+            {
+                try
+                {
+                    var decoded = await OfficePreviewLoader.LoadEmbeddedMediaImageAsync(
+                        filePath,
+                        block.MediaEntryPath,
+                        imgCapW,
+                        imgCapH,
+                        ct);
+
+                    if (!ct.IsCancellationRequested && decoded is { } img)
+                    {
+                        var imageControl = new Image
+                        {
+                            Source = FileDetailsService.CreateWriteableBitmapFromBgra(img.BgraPixels, img.Width, img.Height),
+                            Stretch = Stretch.Uniform,
+                            MaxHeight = 520,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                        };
+                        WordPageContentStack.Children.Add(imageControl);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Skip unsupported legacy vector images (e.g. EMF/WMF).
+                }
+            }
+            else if (block.Kind == WordBlockKind.TableRow && block.TableCells is { Count: > 0 } cells)
+            {
+                var rowGrid = new Grid { ColumnSpacing = 8 };
+                for (int c = 0; c < cells.Count; c++)
+                {
+                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    var cellText = new TextBlock
+                    {
+                        Text = cells[c],
+                        FontSize = 12.5,
+                        TextWrapping = TextWrapping.Wrap,
+                        IsTextSelectionEnabled = true,
+                    };
+                    Grid.SetColumn(cellText, c);
+                    rowGrid.Children.Add(cellText);
+                }
+
+                WordPageContentStack.Children.Add(new Border
+                {
+                    BorderBrush = borderBrush,
+                    BorderThickness = new Thickness(0, 0, 0, 1),
+                    Padding = new Thickness(6, 5, 6, 5),
+                    Child = rowGrid,
+                });
+            }
+            else
+            {
+                var tb = new TextBlock
+                {
+                    Text = block.Text,
+                    TextWrapping = TextWrapping.Wrap,
+                    IsTextSelectionEnabled = true,
+                    FontSize = block.Kind switch
+                    {
+                        WordBlockKind.Heading1 => 22,
+                        WordBlockKind.Heading2 => 17,
+                        WordBlockKind.Heading3 => 14.5,
+                        _ => 13.5,
+                    },
+                    FontWeight = block.Kind is WordBlockKind.Heading1 or WordBlockKind.Heading2 or WordBlockKind.Heading3
+                        ? Microsoft.UI.Text.FontWeights.SemiBold
+                        : Microsoft.UI.Text.FontWeights.Normal,
+                    LineHeight = block.Kind == WordBlockKind.Paragraph ? 21 : 0,
+                    Margin = block.Kind switch
+                    {
+                        WordBlockKind.Heading1 => new Thickness(0, 6, 0, 2),
+                        WordBlockKind.Heading2 => new Thickness(0, 4, 0, 2),
+                        _ => new Thickness(0),
+                    },
+                };
+                WordPageContentStack.Children.Add(tb);
+            }
+        }
+
+        UpdateDetailsStrip(details, $"Page {page.PageNumber} of {_currentWordPages.Count}");
+    }
+
+    private async void NavigateWordPageAsync(int delta)
+    {
+        if (_currentWordPages is null || _currentWordPages.Count == 0 || _currentDetails is null || string.IsNullOrEmpty(_currentFilePath))
+        {
+            return;
+        }
+
+        int next = Math.Clamp(_currentWordPageIndex + delta, 0, _currentWordPages.Count - 1);
+        if (next == _currentWordPageIndex) return;
+        _currentWordPageIndex = next;
+
+        _auxCts?.Cancel();
+        _auxCts?.Dispose();
+        _auxCts = new CancellationTokenSource();
+        try
+        {
+            await RenderCurrentWordPageAsync(_currentFilePath, _currentDetails, _auxCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private bool IsDocCanvasLight()
+    {
+        if (_docCanvasThemeOverride.HasValue)
+        {
+            return _docCanvasThemeOverride.Value == ElementTheme.Light;
+        }
+        return !_isDarkTheme;
+    }
+
+    private void ApplyDocCanvasThemeVisuals()
+    {
+        bool lightCanvas = IsDocCanvasLight();
+        var canvasTheme = lightCanvas ? ElementTheme.Light : ElementTheme.Dark;
+
+        // Word paper surface toggles Light/Dark while keeping outer scrollbars matched to Windows theme.
+        WordPageCardBorder.RequestedTheme = canvasTheme;
+        WordPageCardBorder.Background = new SolidColorBrush(lightCanvas
+            ? Color.FromArgb(255, 255, 255, 255)
+            : Color.FromArgb(255, 31, 31, 31));
+        WordPageCardBorder.BorderBrush = new SolidColorBrush(lightCanvas
+            ? Color.FromArgb(255, 218, 218, 218)
+            : Color.FromArgb(255, 58, 58, 58));
+
+        // Update toggle button labels & icons (offer opposite mode to switch to).
+        WordThemeToggleIcon.Glyph = lightCanvas ? "\uE708" : "\uE706";
+        WordThemeToggleLabel.Text = lightCanvas ? "Dark Page" : "Light Page";
+
+        ExcelThemeToggleIcon.Glyph = lightCanvas ? "\uE708" : "\uE706";
+        ExcelThemeToggleLabel.Text = lightCanvas ? "Dark Sheet" : "Light Sheet";
+
+        // Excel sheet surface toggles Light/Dark while SpreadsheetListView's outer ScrollBar keeps Windows theme.
+        SpreadsheetHeaderRow.RequestedTheme = canvasTheme;
+        SpreadsheetHeaderRow.Background = new SolidColorBrush(lightCanvas
+            ? Color.FromArgb(255, 243, 243, 243)
+            : Color.FromArgb(255, 38, 38, 38));
+
+        if (SpreadsheetPanel.Visibility == Visibility.Visible && _currentDetails is not null && _activeSpreadsheetSheet is not null)
+        {
+            RenderSpreadsheetTabsAndGrid(_currentDetails);
+        }
+    }
+
+    private void DocCanvasThemeToggle_Click(object sender, RoutedEventArgs e)
+    {
+        bool currentlyLight = IsDocCanvasLight();
+        _docCanvasThemeOverride = currentlyLight ? ElementTheme.Dark : ElementTheme.Light;
+        ApplyDocCanvasThemeVisuals();
+    }
+
     private void RenderSpreadsheetTabsAndGrid(FileDetailsInfo details)
     {
         if (_currentSheets is null || _currentSheets.Count == 0) return;
+
+        bool lightCanvas = IsDocCanvasLight();
+        var canvasTheme = lightCanvas ? ElementTheme.Light : ElementTheme.Dark;
 
         SheetTabsPanel.Children.Clear();
         for (int i = 0; i < _currentSheets.Count; i++)
@@ -1144,74 +1348,153 @@ public sealed partial class PreviewWindow : Window
         }
 
         var sheet = _currentSheets[Math.Clamp(_currentSheetIndex, 0, _currentSheets.Count - 1)];
-        SpreadsheetGridHost.Children.Clear();
-        SpreadsheetGridHost.RowDefinitions.Clear();
-        SpreadsheetGridHost.ColumnDefinitions.Clear();
+        _activeSpreadsheetSheet = sheet;
 
-        // Column 0 = row number header; Columns 1..ColumnCount = spreadsheet columns A..Z
-        SpreadsheetGridHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
+        var borderBrush = new SolidColorBrush(lightCanvas
+            ? Color.FromArgb(255, 214, 214, 214)
+            : Color.FromArgb(255, 58, 58, 58));
+        var headerBg = new SolidColorBrush(lightCanvas
+            ? Color.FromArgb(255, 243, 243, 243)
+            : Color.FromArgb(255, 38, 38, 38));
+        var headerInk = new SolidColorBrush(lightCanvas
+            ? Color.FromArgb(255, 32, 32, 32)
+            : Color.FromArgb(255, 235, 235, 235));
+
+        // Build column letter header bar (Row # + A..Z) inside ListView.Header so it scrolls horizontally in lockstep.
+        SpreadsheetHeaderRow.RequestedTheme = canvasTheme;
+        SpreadsheetHeaderRow.Background = headerBg;
+        SpreadsheetHeaderRow.Children.Clear();
+        SpreadsheetHeaderRow.Children.Add(CreateFixedHeaderCell(string.Empty, 44, borderBrush, headerBg, headerInk));
         for (int c = 0; c < sheet.ColumnCount; c++)
         {
-            SpreadsheetGridHost.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, MinWidth = 96, MaxWidth = 280 });
+            int w = c < sheet.ColumnWidths.Length ? sheet.ColumnWidths[c] : 96;
+            SpreadsheetHeaderRow.Children.Add(CreateFixedHeaderCell(GetExcelColumnLabel(c), w, borderBrush, headerBg, headerInk));
         }
 
-        // Row 0 = column letter headers
-        SpreadsheetGridHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        var borderBrush = Application.Current.Resources.TryGetValue("DividerStrokeColorDefaultBrush", out object? bObj) && bObj is Brush bb
-            ? bb
-            : new SolidColorBrush(Colors.Gray);
-        var headerBg = Application.Current.Resources.TryGetValue("CardBackgroundFillColorDefaultBrush", out object? hObj) && hObj is Brush hb
-            ? hb
-            : new SolidColorBrush(Colors.Transparent);
-
-        AddSpreadsheetCell(0, 0, string.Empty, isHeader: true, borderBrush, headerBg);
-        for (int c = 0; c < sheet.ColumnCount; c++)
-        {
-            AddSpreadsheetCell(0, c + 1, GetExcelColumnLabel(c), isHeader: true, borderBrush, headerBg);
-        }
-
-        for (int r = 0; r < sheet.Rows.Count; r++)
-        {
-            SpreadsheetGridHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            AddSpreadsheetCell(r + 1, 0, (r + 1).ToString(), isHeader: true, borderBrush, headerBg);
-
-            var rowArr = sheet.Rows[r];
-            for (int c = 0; c < sheet.ColumnCount && c < rowArr.Length; c++)
-            {
-                AddSpreadsheetCell(r + 1, c + 1, rowArr[c], isHeader: false, borderBrush, null);
-            }
-        }
+        // Bind row indices to UI-virtualized ListView (ContentTemplateRoot is a recycled StackPanel).
+        SpreadsheetListView.ItemsSource = null;
+        SpreadsheetListView.ItemsSource = Enumerable.Range(0, sheet.Rows.Count).ToList();
 
         string rowLabel = sheet.IsTruncated ? $"{sheet.TotalRowsParsed}+ rows" : $"{sheet.TotalRowsParsed} rows";
         UpdateDetailsStrip(details, $"{_currentSheets.Count} {(_currentSheets.Count == 1 ? "sheet" : "sheets")} · {sheet.Name} ({rowLabel})");
     }
 
-    private void AddSpreadsheetCell(int row, int col, string text, bool isHeader, Brush borderBrush, Brush? background)
+    private void SpreadsheetListView_ContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
-        var tb = new TextBlock
+        if (args.InRecycleQueue || _activeSpreadsheetSheet is null || args.Item is not int rowIndex)
+        {
+            return;
+        }
+
+        var sheet = _activeSpreadsheetSheet;
+        if (rowIndex < 0 || rowIndex >= sheet.Rows.Count) return;
+
+        if (args.ItemContainer.ContentTemplateRoot is not StackPanel rowPanel)
+        {
+            return;
+        }
+
+        bool lightCanvas = IsDocCanvasLight();
+        var borderBrush = new SolidColorBrush(lightCanvas
+            ? Color.FromArgb(255, 224, 224, 224)
+            : Color.FromArgb(255, 52, 52, 52));
+        var rowBg = new SolidColorBrush(lightCanvas
+            ? (rowIndex % 2 == 0 ? Color.FromArgb(255, 255, 255, 255) : Color.FromArgb(255, 249, 249, 250))
+            : (rowIndex % 2 == 0 ? Color.FromArgb(255, 30, 30, 30) : Color.FromArgb(255, 35, 35, 35)));
+        var rowNumBg = new SolidColorBrush(lightCanvas
+            ? Color.FromArgb(255, 243, 243, 243)
+            : Color.FromArgb(255, 38, 38, 38));
+        var cellInk = new SolidColorBrush(lightCanvas
+            ? Color.FromArgb(255, 24, 24, 24)
+            : Color.FromArgb(255, 240, 240, 240));
+        var rowNumInk = new SolidColorBrush(lightCanvas
+            ? Color.FromArgb(255, 96, 96, 96)
+            : Color.FromArgb(255, 165, 165, 165));
+
+        rowPanel.Background = rowBg;
+
+        // Rebuild recycled row cells only when column count changes.
+        if (rowPanel.Children.Count != sheet.ColumnCount + 1)
+        {
+            rowPanel.Children.Clear();
+            rowPanel.Children.Add(CreateFixedDataCell(44, borderBrush, rowNumBg, rowNumInk, isRowNum: true));
+            for (int c = 0; c < sheet.ColumnCount; c++)
+            {
+                int w = c < sheet.ColumnWidths.Length ? sheet.ColumnWidths[c] : 96;
+                rowPanel.Children.Add(CreateFixedDataCell(w, borderBrush, null, cellInk, isRowNum: false));
+            }
+        }
+
+        var rowArr = sheet.Rows[rowIndex];
+
+        if (rowPanel.Children[0] is Border rowNumBorder)
+        {
+            rowNumBorder.BorderBrush = borderBrush;
+            rowNumBorder.Background = rowNumBg;
+            if (rowNumBorder.Child is TextBlock rowNumTb)
+            {
+                rowNumTb.Text = (rowIndex + 1).ToString();
+                rowNumTb.Foreground = rowNumInk;
+            }
+        }
+
+        for (int c = 0; c < sheet.ColumnCount; c++)
+        {
+            if (rowPanel.Children[c + 1] is Border cellBorder)
+            {
+                cellBorder.BorderBrush = borderBrush;
+                string cellText = c < rowArr.Length ? rowArr[c] : string.Empty;
+                if (cellBorder.Child is TextBlock tb)
+                {
+                    tb.Text = cellText;
+                    tb.Foreground = cellInk;
+                }
+                ToolTipService.SetToolTip(cellBorder, cellText.Length > 24 ? cellText : null);
+            }
+        }
+
+        args.Handled = true;
+    }
+
+    private static Border CreateFixedHeaderCell(string text, int width, Brush borderBrush, Brush bg, Brush fg) => new()
+    {
+        Width = width,
+        Height = 28,
+        BorderBrush = borderBrush,
+        BorderThickness = new Thickness(0, 0, 1, 1),
+        Background = bg,
+        Padding = new Thickness(6, 0, 6, 0),
+        Child = new TextBlock
         {
             Text = text,
-            FontSize = 12,
-            FontWeight = isHeader ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            MaxLines = 1,
+            FontSize = 11.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = fg,
             VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = isHeader ? HorizontalAlignment.Center : HorizontalAlignment.Left,
-        };
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        },
+    };
 
-        var cell = new Border
+    private static Border CreateFixedDataCell(int width, Brush borderBrush, Brush? bg, Brush fg, bool isRowNum) => new()
+    {
+        Width = width,
+        MinHeight = 28,
+        BorderBrush = borderBrush,
+        BorderThickness = new Thickness(0, 0, 1, 1),
+        Background = bg,
+        Padding = new Thickness(8, 4, 8, 4),
+        Child = new TextBlock
         {
-            BorderBrush = borderBrush,
-            BorderThickness = new Thickness(0, 0, 1, 1),
-            Padding = new Thickness(8, 4, 8, 4),
-            Background = background,
-            Child = tb,
-        };
-
-        Grid.SetRow(cell, row);
-        Grid.SetColumn(cell, col);
-        SpreadsheetGridHost.Children.Add(cell);
-    }
+            FontSize = 12,
+            Foreground = fg,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = isRowNum ? HorizontalAlignment.Center : HorizontalAlignment.Left,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 2,
+            TextWrapping = TextWrapping.Wrap,
+        },
+    };
 
     private static string GetExcelColumnLabel(int zeroBasedCol)
     {
@@ -1536,13 +1819,18 @@ public sealed partial class PreviewWindow : Window
         _pdfSession = null;
         _currentSlides = null;
         _currentSlideIndex = 0;
+        _currentWordPages = null;
+        _currentWordPageIndex = 0;
         _currentSheets = null;
         _currentSheetIndex = 0;
+        _activeSpreadsheetSheet = null;
 
         PreviewImage.Source = null;
         PdfPageImage.Source = null;
         SlideImagesPanel.Children.Clear();
-        SpreadsheetGridHost.Children.Clear();
+        WordPageContentStack.Children.Clear();
+        SpreadsheetListView.ItemsSource = null;
+        SpreadsheetHeaderRow.Children.Clear();
         SheetTabsPanel.Children.Clear();
         TitleFileIcon.Source = null;
         SummaryFileIcon.Source = null;
@@ -1605,6 +1893,7 @@ public sealed partial class PreviewWindow : Window
         PdfPanel.Visibility = Visibility.Collapsed;
         TextPanel.Visibility = Visibility.Collapsed;
         ShellPreviewFramePanel.Visibility = Visibility.Collapsed;
+        WordDocumentPanel.Visibility = Visibility.Collapsed;
         SlideDeckPanel.Visibility = Visibility.Collapsed;
         SpreadsheetPanel.Visibility = Visibility.Collapsed;
         OfficePanel.Visibility = Visibility.Collapsed;
@@ -1742,9 +2031,35 @@ public sealed partial class PreviewWindow : Window
 
     private void PdfNextButton_Click(object sender, RoutedEventArgs e) => NavigatePdfPageAsync(1);
 
+    private void WordPrevButton_Click(object sender, RoutedEventArgs e) => NavigateWordPageAsync(-1);
+
+    private void WordNextButton_Click(object sender, RoutedEventArgs e) => NavigateWordPageAsync(1);
+
     private void SlidePrevButton_Click(object sender, RoutedEventArgs e) => NavigateSlideAsync(-1);
 
     private void SlideNextButton_Click(object sender, RoutedEventArgs e) => NavigateSlideAsync(1);
+
+    private void SlideDeckPanel_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e)
+    {
+        if (_currentSlides is null || _currentSlides.Count <= 1) return;
+
+        double dy = e.Cumulative.Translation.Y;
+        double dx = e.Cumulative.Translation.X;
+
+        // Vertical touch swipe: swipe up = next slide, swipe down = previous slide (strictly clamped, no wrap).
+        if (Math.Abs(dy) >= 40 && Math.Abs(dy) > Math.Abs(dx))
+        {
+            if (dy < 0 && _currentSlideIndex < _currentSlides.Count - 1)
+            {
+                NavigateSlideAsync(1);
+            }
+            else if (dy > 0 && _currentSlideIndex > 0)
+            {
+                NavigateSlideAsync(-1);
+            }
+            e.Handled = true;
+        }
+    }
 
     private void SlideDeckPanel_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
@@ -1839,6 +2154,19 @@ public sealed partial class PreviewWindow : Window
             else if (e.Key == VirtualKey.PageDown)
             {
                 NavigatePdfPageAsync(1);
+                e.Handled = true;
+            }
+        }
+        else if (WordDocumentPanel.Visibility == Visibility.Visible)
+        {
+            if (e.Key == VirtualKey.PageUp)
+            {
+                NavigateWordPageAsync(-1);
+                e.Handled = true;
+            }
+            else if (e.Key == VirtualKey.PageDown)
+            {
+                NavigateWordPageAsync(1);
                 e.Handled = true;
             }
         }
