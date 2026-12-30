@@ -29,10 +29,25 @@ internal static class Program
         ResourceOptimizer.SetEfficiencyMode(true);
 
         using var trayIcon = new TrayIconService();
+        using var energySaver = new EnergySaverMonitor(trayIcon.Dispatch);
+        energySaver.Start(initialWaitMs: 150);
+        ResourceOptimizer.SetEnergySaverMode(energySaver.IsEnergySaverActive);
+
         using var keepAwake = new KeepAwakeService(trayIcon.Dispatch);
         var settings = new SettingsService();
         var startup = new StartupService();
         using var supervisor = new WorkerSupervisor(settings, trayIcon.Dispatch);
+        supervisor.NotifyEnergySaverChanged(energySaver.IsEnergySaverActive);
+
+        energySaver.EnergySaverChanged += (_, isActive) =>
+        {
+            ResourceOptimizer.SetEnergySaverMode(isActive);
+            supervisor.NotifyEnergySaverChanged(isActive);
+            if (isActive)
+            {
+                ResourceOptimizer.TrimMemoryToIdleBaseline();
+            }
+        };
 
         bool exiting = false;
         void RequestExit()

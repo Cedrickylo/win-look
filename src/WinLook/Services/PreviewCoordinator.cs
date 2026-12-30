@@ -11,6 +11,7 @@ namespace WinLook.Services;
 public sealed class PreviewCoordinator : IDisposable
 {
     private const int ArrowDebounceMs = 50;
+    private const int ArrowDebounceEnergySaverMs = 110;
 
     private readonly DispatcherQueue _dispatcherQueue;
     private readonly KeyboardHookService _keyboardHook;
@@ -24,6 +25,7 @@ public sealed class PreviewCoordinator : IDisposable
     private bool _closeOnFocusLost;
     private bool _autoPlayMedia;
     private bool _autoResizeToContent;
+    private bool _isEnergySaverActive;
     private bool _disposed;
 
     public event EventHandler<bool>? AlwaysOnTopChanged;
@@ -94,6 +96,13 @@ public sealed class PreviewCoordinator : IDisposable
         _previewWindow?.RefreshSystemAppearance();
     }
 
+    public void SetEnergySaverActive(bool isActive)
+    {
+        if (_isEnergySaverActive == isActive) return;
+        _isEnergySaverActive = isActive;
+        _previewWindow?.SetEnergySaverActive(isActive);
+    }
+
     public bool IsEnabled
     {
         get => _keyboardHook.IsEnabled;
@@ -128,7 +137,8 @@ public sealed class PreviewCoordinator : IDisposable
         DispatcherQueue dispatcherQueue,
         KeyboardHookService keyboardHook,
         ShellExplorerService shellExplorer,
-        SettingsService settings)
+        SettingsService settings,
+        bool initialEnergySaverActive = false)
     {
         _dispatcherQueue = dispatcherQueue;
         _keyboardHook = keyboardHook;
@@ -138,6 +148,7 @@ public sealed class PreviewCoordinator : IDisposable
         _closeOnFocusLost = _settings.GetCloseOnFocusLost();
         _autoPlayMedia = _settings.GetAutoPlayMedia();
         _autoResizeToContent = _settings.GetAutoResizeToContent();
+        _isEnergySaverActive = initialEnergySaverActive;
 
         _keyboardHook.IsPreviewOpenProvider = () => _previewWindow is { IsPreviewVisible: true };
         _keyboardHook.PreviewWindowHwndProvider = () => _previewWindow?.Hwnd ?? 0;
@@ -196,7 +207,7 @@ public sealed class PreviewCoordinator : IDisposable
     {
         try
         {
-            await Task.Delay(ArrowDebounceMs, ct);
+            await Task.Delay(_isEnergySaverActive ? ArrowDebounceEnergySaverMs : ArrowDebounceMs, ct);
             if (!ct.IsCancellationRequested && !_disposed && _previewWindow is { IsPreviewVisible: true })
             {
                 _previewWindow.HotSwapFile(filePath);
@@ -212,7 +223,7 @@ public sealed class PreviewCoordinator : IDisposable
     {
         if (_previewWindow is not null) return;
 
-        _previewWindow = new PreviewWindow(_alwaysOnTop, _closeOnFocusLost, _autoPlayMedia, _autoResizeToContent);
+        _previewWindow = new PreviewWindow(_alwaysOnTop, _closeOnFocusLost, _autoPlayMedia, _autoResizeToContent, _isEnergySaverActive);
         _previewWindow.PreviewClosed += OnPreviewWindowClosed;
         _previewWindow.AlwaysOnTopChanged += OnPreviewAlwaysOnTopChanged;
     }

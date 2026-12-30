@@ -19,6 +19,7 @@ public sealed class HostIpcClient : IDisposable
     public event EventHandler? SuspendRequested;
     public event EventHandler? ResumeRequested;
     public event EventHandler? AppearanceChanged;
+    public event EventHandler<bool>? EnergySaverChanged;
     public event EventHandler? ShutdownRequested;
 
     public void Start()
@@ -83,6 +84,9 @@ public sealed class HostIpcClient : IDisposable
                         break;
                     case HostCommandType.AppearanceChanged:
                         AppearanceChanged?.Invoke(this, EventArgs.Empty);
+                        break;
+                    case HostCommandType.EnergySaverChanged when msg.BoolValue is bool energySaverOn:
+                        EnergySaverChanged?.Invoke(this, energySaverOn);
                         break;
                     case HostCommandType.Shutdown:
                         ShutdownRequested?.Invoke(this, EventArgs.Empty);

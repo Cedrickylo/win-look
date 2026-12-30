@@ -4,30 +4,92 @@ using WinLook.Interop;
 namespace WinLook.Services;
 
 /// <summary>
-/// Manages Windows 11 EcoQoS (Efficiency Mode), process priority, and on-demand memory trimming
-/// so WinLook consumes minimal CPU, GPU, RAM, and battery while idle or running Keep Awake.
+/// Manages Windows 11 EcoQoS (Efficiency Mode), Energy Saver throttling, process priority,
+/// and on-demand memory trimming so WinLook consumes minimal CPU, GPU, RAM, and battery.
 /// </summary>
 public static unsafe class ResourceOptimizer
 {
+    private static readonly object s_gate = new();
     private static bool s_isEfficiencyMode;
+    private static bool s_isEnergySaverMode;
+    private static bool s_hasApplied;
+    private static uint s_lastStateMask;
+    private static uint s_lastPriorityClass;
+
+    public static bool IsEnergySaverMode
+    {
+        get
+        {
+            lock (s_gate) return s_isEnergySaverMode;
+        }
+    }
 
     /// <summary>
-    /// Enables or disables Windows 11 Efficiency Mode (EcoQoS + BELOW_NORMAL priority).
-    /// When enabled, Windows schedules the app on E-cores at minimal power/voltage.
-    /// Keep Awake (SetThreadExecutionState) remains 100% effective in EcoQoS with 0% CPU overhead.
+    /// Enables or disables Windows 11 Efficiency Mode (EcoQoS + IGNORE_TIMER_RESOLUTION + BELOW_NORMAL priority).
+    /// When Energy Saver is active, EcoQoS + IDLE_PRIORITY_CLASS remains locked on even if <paramref name="enable"/> is false.
     /// </summary>
     public static void SetEfficiencyMode(bool enable)
     {
-        if (s_isEfficiencyMode == enable) return;
-        s_isEfficiencyMode = enable;
+        lock (s_gate)
+        {
+            s_isEfficiencyMode = enable;
+            ApplyCurrentPowerProfileLocked();
+        }
+    }
+
+    /// <summary>
+    /// Locks process power throttling into EcoQoS (EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION)
+    /// and IDLE_PRIORITY_CLASS while Windows Energy Saver is active.
+    /// </summary>
+    public static void SetEnergySaverMode(bool active)
+    {
+        lock (s_gate)
+        {
+            s_isEnergySaverMode = active;
+            ApplyCurrentPowerProfileLocked();
+        }
+    }
+
+    private static void ApplyCurrentPowerProfileLocked()
+    {
+        const uint ecoMask = SharedNativeMethods.PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                           | SharedNativeMethods.PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+
+        uint desiredStateMask;
+        uint desiredPriority;
+
+        if (s_isEnergySaverMode)
+        {
+            desiredStateMask = ecoMask;
+            desiredPriority = SharedNativeMethods.IDLE_PRIORITY_CLASS;
+        }
+        else if (s_isEfficiencyMode)
+        {
+            desiredStateMask = ecoMask;
+            desiredPriority = SharedNativeMethods.BELOW_NORMAL_PRIORITY_CLASS;
+        }
+        else
+        {
+            desiredStateMask = 0u;
+            desiredPriority = SharedNativeMethods.NORMAL_PRIORITY_CLASS;
+        }
+
+        if (s_hasApplied && s_lastStateMask == desiredStateMask && s_lastPriorityClass == desiredPriority)
+        {
+            return;
+        }
+
+        s_hasApplied = true;
+        s_lastStateMask = desiredStateMask;
+        s_lastPriorityClass = desiredPriority;
 
         nint hProcess = SharedNativeMethods.GetCurrentProcess();
 
         var throttling = new SharedNativeMethods.PROCESS_POWER_THROTTLING_STATE
         {
             Version = SharedNativeMethods.PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask = SharedNativeMethods.PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask = enable ? SharedNativeMethods.PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0u,
+            ControlMask = ecoMask,
+            StateMask = desiredStateMask,
         };
 
         SharedNativeMethods.SetProcessInformation(
@@ -36,9 +98,7 @@ public static unsafe class ResourceOptimizer
             &throttling,
             sizeof(SharedNativeMethods.PROCESS_POWER_THROTTLING_STATE));
 
-        SharedNativeMethods.SetPriorityClass(
-            hProcess,
-            enable ? SharedNativeMethods.BELOW_NORMAL_PRIORITY_CLASS : SharedNativeMethods.NORMAL_PRIORITY_CLASS);
+        SharedNativeMethods.SetPriorityClass(hProcess, desiredPriority);
     }
 
     /// <summary>

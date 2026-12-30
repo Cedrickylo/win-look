@@ -15,14 +15,15 @@ public static class ImagePreviewDecoder
         string filePath,
         int maxPixelWidth,
         int maxPixelHeight,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool lowPower = false)
     {
         ct.ThrowIfCancellationRequested();
         maxPixelWidth = Math.Max(64, maxPixelWidth);
         maxPixelHeight = Math.Max(64, maxPixelHeight);
 
         string ext = Path.GetExtension(filePath);
-        return await DecodeWithWicAsync(filePath, ext, maxPixelWidth, maxPixelHeight, ct).ConfigureAwait(false);
+        return await DecodeWithWicAsync(filePath, ext, maxPixelWidth, maxPixelHeight, lowPower, ct).ConfigureAwait(false);
     }
 
     private static async Task<ImageDecodeResult> DecodeWithWicAsync(
@@ -30,6 +31,7 @@ public static class ImagePreviewDecoder
         string ext,
         int maxPixelWidth,
         int maxPixelHeight,
+        bool lowPower,
         CancellationToken ct)
     {
         var storageFile = await StorageFile.GetFileFromPathAsync(filePath).AsTask(ct).ConfigureAwait(false);
@@ -68,7 +70,7 @@ public static class ImagePreviewDecoder
         {
             ScaledWidth = (uint)scaledRawW,
             ScaledHeight = (uint)scaledRawH,
-            InterpolationMode = BitmapInterpolationMode.Fant,
+            InterpolationMode = lowPower ? BitmapInterpolationMode.Linear : BitmapInterpolationMode.Fant,
         };
 
         var pixelData = await decoder.GetPixelDataAsync(

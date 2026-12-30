@@ -36,6 +36,7 @@ public sealed class WorkerSupervisor : IDisposable
 
     private bool _desiredEnabled;
     private bool _isSuspended;
+    private bool _isEnergySaverActive;
     private bool _shuttingDown;
     private bool _disposed;
     private int _consecutiveCrashes;
@@ -171,6 +172,19 @@ public sealed class WorkerSupervisor : IDisposable
         _ = SendHostCommandAsync(new HostToWorkerMessage(HostCommandType.AppearanceChanged));
     }
 
+    public void NotifyEnergySaverChanged(bool isActive)
+    {
+        bool suspended;
+        lock (_gate)
+        {
+            _isEnergySaverActive = isActive;
+            suspended = _isSuspended;
+        }
+        if (suspended) return;
+
+        _ = SendHostCommandAsync(new HostToWorkerMessage(HostCommandType.EnergySaverChanged, BoolValue: isActive));
+    }
+
     private void StartWorkerAndPipe()
     {
         string workerPath = Path.Combine(AppContext.BaseDirectory, WorkerExeName);
@@ -264,10 +278,16 @@ public sealed class WorkerSupervisor : IDisposable
         {
             await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
 
-            // Re-sync settings immediately on worker connect.
+            // Re-sync settings and Energy Saver state immediately on worker connect.
             await SendHostCommandAsync(new HostToWorkerMessage(
                 HostCommandType.SetSettings,
                 _settings.GetQuickLookSettings())).ConfigureAwait(false);
+
+            bool energySaverActive;
+            lock (_gate) energySaverActive = _isEnergySaverActive;
+            await SendHostCommandAsync(new HostToWorkerMessage(
+                HostCommandType.EnergySaverChanged,
+                BoolValue: energySaverActive)).ConfigureAwait(false);
 
             using var reader = IpcProtocol.CreateReader(pipe);
             while (!ct.IsCancellationRequested && pipe.IsConnected)

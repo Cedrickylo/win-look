@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -11,6 +12,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.Win32;
 using Windows.ApplicationModel.DataTransfer;
@@ -35,6 +37,7 @@ public sealed partial class PreviewWindow : Window
     private const int DefaultWindowHeight = 640;
 
     private readonly UISettings _uiSettings = new();
+    private readonly AccessibilitySettings _accessibilitySettings = new();
     private readonly nint _hwnd;
     private readonly AppWindow _appWindow;
     private readonly OverlappedPresenter _presenter;
@@ -76,6 +79,12 @@ public sealed partial class PreviewWindow : Window
     private NativeMethods.POINT _dragStartCursor;
     private PointInt32 _dragStartWindowPos;
     private bool _isDarkTheme;
+    private bool _isEnergySaverActive;
+    private bool _backdropTransitionInitialized;
+    private bool _backdropTargetTransparency;
+    private int _backdropTransitionVersion;
+    private Storyboard? _backdropStoryboard;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _backdropAttachDelayTimer;
     private ElementTheme? _docCanvasThemeOverride;
     private bool _isClosing;
     private bool _allowRealClose;
@@ -92,7 +101,8 @@ public sealed partial class PreviewWindow : Window
         bool initialAlwaysOnTop = false,
         bool initialCloseOnFocusLost = false,
         bool initialAutoPlayMedia = true,
-        bool initialAutoResizeToContent = true)
+        bool initialAutoResizeToContent = true,
+        bool initialEnergySaverActive = false)
     {
         InitializeComponent();
 
@@ -104,6 +114,7 @@ public sealed partial class PreviewWindow : Window
         _rootVisual = ElementCompositionPreview.GetElementVisual(RootGrid);
         _compositor = _rootVisual.Compositor;
         _foregroundChangedDelegate = OnSystemForegroundChanged;
+        _isEnergySaverActive = initialEnergySaverActive;
 
         ConfigureExplorerWindowChrome();
         ApplyAppIcon();
@@ -456,9 +467,36 @@ public sealed partial class PreviewWindow : Window
         DispatcherQueue.TryEnqueue(ApplySystemVisualSettings);
     }
 
+    public void SetEnergySaverActive(bool isActive)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_isEnergySaverActive == isActive) return;
+            _isEnergySaverActive = isActive;
+            ApplySystemVisualSettings();
+
+            if (isActive && !_isVisible)
+            {
+                ResourceOptimizer.TrimMemoryToIdleBaseline();
+            }
+        });
+    }
+
     private void OnUiSettingsChanged(UISettings sender, object args)
     {
         DispatcherQueue.TryEnqueue(ApplySystemVisualSettings);
+    }
+
+    private bool IsHighContrastEnabled()
+    {
+        try
+        {
+            return _accessibilitySettings.HighContrast;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private bool ReadWindowsIsDarkAppMode()
@@ -482,6 +520,11 @@ public sealed partial class PreviewWindow : Window
 
     private bool ReadWindowsTransparencyEnabled()
     {
+        if (_isEnergySaverActive || ResourceOptimizer.IsEnergySaverMode)
+        {
+            return false;
+        }
+
         bool regTransparency = true;
         try
         {
@@ -497,6 +540,53 @@ public sealed partial class PreviewWindow : Window
         }
 
         return regTransparency && _uiSettings.AdvancedEffectsEnabled;
+    }
+
+    private void CancelBackdropTransition()
+    {
+        _backdropTransitionVersion++;
+
+        if (_backdropAttachDelayTimer is not null)
+        {
+            _backdropAttachDelayTimer.Stop();
+            _backdropAttachDelayTimer = null;
+        }
+
+        if (_backdropStoryboard is not null)
+        {
+            _backdropStoryboard.Stop();
+            _backdropStoryboard = null;
+        }
+    }
+
+    private void StartBackdropOpacityAnimation(double targetOpacity, int durationMs, Action onCompleted)
+    {
+        int version = _backdropTransitionVersion;
+        double currentOpacity = BackdropFallbackLayer.Opacity;
+
+        var anim = new DoubleAnimation
+        {
+            From = currentOpacity,
+            To = targetOpacity,
+            Duration = new Duration(TimeSpan.FromMilliseconds(durationMs)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+
+        Storyboard.SetTarget(anim, BackdropFallbackLayer);
+        Storyboard.SetTargetProperty(anim, "Opacity");
+
+        var sb = new Storyboard();
+        sb.Children.Add(anim);
+        sb.Completed += (_, _) =>
+        {
+            if (_backdropTransitionVersion != version) return;
+            _backdropStoryboard = null;
+            BackdropFallbackLayer.Opacity = targetOpacity;
+            onCompleted();
+        };
+
+        _backdropStoryboard = sb;
+        sb.Begin();
     }
 
     private unsafe void ApplySystemVisualSettings()
@@ -516,25 +606,107 @@ public sealed partial class PreviewWindow : Window
 
         ApplyDocCanvasThemeVisuals();
 
-        // Respect Windows "Transparency effects" setting (both Personalize\EnableTransparency and UISettings.AdvancedEffectsEnabled).
-        bool transparencyOn = ReadWindowsTransparencyEnabled();
-
-        if (transparencyOn && MicaController.IsSupported())
+        // High Contrast mode: snap immediately, clear custom fallback brushes, no Mica or transitions.
+        if (IsHighContrastEnabled())
         {
-            // Only hold live Mica GPU backdrop while visible (keeps idle VRAM at zero when hidden).
-            if (_isVisible && SystemBackdrop is not MicaBackdrop)
+            CancelBackdropTransition();
+            SystemBackdrop = null;
+            BackdropFallbackLayer.Opacity = 0.0;
+            BackdropFallbackLayer.Background = null;
+            RootGrid.Background = null;
+            _backdropTargetTransparency = false;
+            _backdropTransitionInitialized = _isVisible;
+            return;
+        }
+
+        // Keep RootGrid transparent; BackdropFallbackLayer carries the exact Windows 11
+        // SolidBackgroundFillColorBase surface so Mica <-> Solid crossfades cleanly with zero DWM flash.
+        RootGrid.Background = new SolidColorBrush(Colors.Transparent);
+        BackdropFallbackLayer.Background = new SolidColorBrush(isDark
+            ? Color.FromArgb(255, 32, 32, 32)
+            : Color.FromArgb(255, 243, 243, 243));
+
+        bool wantTransparency = ReadWindowsTransparencyEnabled() && MicaController.IsSupported();
+
+        // Hidden window: release live GPU Mica backdrop to keep idle VRAM at zero.
+        if (!_isVisible)
+        {
+            CancelBackdropTransition();
+            SystemBackdrop = null;
+            BackdropFallbackLayer.Opacity = wantTransparency ? 0.0 : 1.0;
+            _backdropTargetTransparency = wantTransparency;
+            _backdropTransitionInitialized = false;
+            return;
+        }
+
+        // Startup / initial reveal: snap immediately with no animation.
+        if (!_backdropTransitionInitialized)
+        {
+            CancelBackdropTransition();
+            _backdropTransitionInitialized = true;
+            _backdropTargetTransparency = wantTransparency;
+
+            if (wantTransparency)
             {
-                SystemBackdrop = new MicaBackdrop { Kind = MicaKind.BaseAlt };
+                if (SystemBackdrop is not MicaBackdrop)
+                {
+                    SystemBackdrop = new MicaBackdrop { Kind = MicaKind.BaseAlt };
+                }
+                BackdropFallbackLayer.Opacity = 0.0;
             }
-            RootGrid.Background = new SolidColorBrush(Colors.Transparent);
+            else
+            {
+                BackdropFallbackLayer.Opacity = 1.0;
+                SystemBackdrop = null;
+            }
+            return;
+        }
+
+        // Deduplicate repeated OS events when target transparency hasn't changed.
+        if (wantTransparency == _backdropTargetTransparency)
+        {
+            return;
+        }
+
+        CancelBackdropTransition();
+        _backdropTargetTransparency = wantTransparency;
+        int version = _backdropTransitionVersion;
+
+        if (!wantTransparency)
+        {
+            // Energy Saver ON / Transparency OFF (Mica -> Solid):
+            // Keep SystemBackdrop attached while crossfading fallback layer to opaque (180ms CubicEase Out),
+            // then detach SystemBackdrop on completion so DWM stops composing blur with zero flash.
+            StartBackdropOpacityAnimation(1.0, 180, () =>
+            {
+                if (_backdropTransitionVersion == version)
+                {
+                    SystemBackdrop = null;
+                }
+            });
         }
         else
         {
-            SystemBackdrop = null;
-            // Exact Windows 11 SolidBackgroundFillColorBase surface when Transparency effects are disabled.
-            RootGrid.Background = new SolidColorBrush(isDark
-                ? Color.FromArgb(255, 32, 32, 32)
-                : Color.FromArgb(255, 243, 243, 243));
+            // Energy Saver OFF / Transparency ON (Solid -> Mica):
+            // Re-attach SystemBackdrop while fallback layer is still opaque, wait ~32ms for DWM to
+            // compose the first Mica frame, then crossfade fallback layer to transparent (200ms CubicEase Out).
+            if (SystemBackdrop is not MicaBackdrop)
+            {
+                SystemBackdrop = new MicaBackdrop { Kind = MicaKind.BaseAlt };
+            }
+
+            var timer = DispatcherQueue.CreateTimer();
+            timer.Interval = TimeSpan.FromMilliseconds(32);
+            timer.IsRepeating = false;
+            timer.Tick += (s, _) =>
+            {
+                s.Stop();
+                if (_backdropTransitionVersion != version || !_isVisible || _isClosing) return;
+                _backdropAttachDelayTimer = null;
+                StartBackdropOpacityAnimation(0.0, 200, static () => { });
+            };
+            _backdropAttachDelayTimer = timer;
+            timer.Start();
         }
     }
 
@@ -633,7 +805,7 @@ public sealed partial class PreviewWindow : Window
         _shellPreviewHost?.Unload();
         DisposeActiveMediaPlayer();
 
-        if (wasPendingReveal || !_uiSettings.AnimationsEnabled)
+        if (wasPendingReveal || !_uiSettings.AnimationsEnabled || _isEnergySaverActive)
         {
             FinishHideAndCleanup();
             return;
@@ -647,6 +819,7 @@ public sealed partial class PreviewWindow : Window
         _allowRealClose = true;
         _isClosing = true;
         CancelPendingIdleTrim();
+        CancelBackdropTransition();
         UpdateForegroundWinEventHook();
         CancelAllPendingLoads();
         ReleaseAllPreviewResources();
@@ -742,7 +915,7 @@ public sealed partial class PreviewWindow : Window
 
     private void PrepareOpenAnimationState()
     {
-        if (!_uiSettings.AnimationsEnabled)
+        if (!_uiSettings.AnimationsEnabled || _isEnergySaverActive)
         {
             _rootVisual.Opacity = 1f;
             _rootVisual.Scale = Vector3.One;
@@ -756,7 +929,7 @@ public sealed partial class PreviewWindow : Window
 
     private void PlayOpenAnimation()
     {
-        if (!_uiSettings.AnimationsEnabled)
+        if (!_uiSettings.AnimationsEnabled || _isEnergySaverActive)
         {
             _rootVisual.Opacity = 1f;
             _rootVisual.Scale = Vector3.One;
@@ -827,6 +1000,8 @@ public sealed partial class PreviewWindow : Window
         _rootVisual.Scale = Vector3.One;
 
         // Release GPU Mica backdrop surfaces while hidden so idle VRAM/GPU usage drops to zero.
+        CancelBackdropTransition();
+        _backdropTransitionInitialized = false;
         SystemBackdrop = null;
         ReleaseAllPreviewResources();
 
@@ -843,12 +1018,13 @@ public sealed partial class PreviewWindow : Window
         var cts = new CancellationTokenSource();
         _idleTrimCts = cts;
         var ct = cts.Token;
+        int delayMs = _isEnergySaverActive ? 150 : 500;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(500, ct).ConfigureAwait(false);
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
                 if (!ct.IsCancellationRequested)
                 {
                     ResourceOptimizer.TrimMemoryToIdleBaseline();
@@ -1002,7 +1178,9 @@ public sealed partial class PreviewWindow : Window
             ? (int)Math.Ceiling((ViewportHost.ActualHeight - 24) * scale)
             : Math.Max(240, _appWindow.ClientSize.Height - (int)Math.Round(96 * scale));
 
-        return (Math.Clamp(pxW, 320, 2560), Math.Clamp(pxH, 240, 1600));
+        int capW = _isEnergySaverActive ? 1600 : 2560;
+        int capH = _isEnergySaverActive ? 1000 : 1600;
+        return (Math.Clamp(pxW, 320, capW), Math.Clamp(pxH, 240, capH));
     }
 
     private async Task LoadSvgAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
@@ -1048,7 +1226,9 @@ public sealed partial class PreviewWindow : Window
         double scale = GetEffectiveDpiScale(hMonitor);
         int maxW = Math.Max(320, (int)(mi.rcWork.Width * 0.75) - (int)Math.Round(24 * scale));
         int maxH = Math.Max(240, (int)(mi.rcWork.Height * 0.75) - (int)Math.Round(92 * scale));
-        return (Math.Clamp(maxW, 320, 2560), Math.Clamp(maxH, 240, 1600));
+        int capW = _isEnergySaverActive ? 1600 : 2560;
+        int capH = _isEnergySaverActive ? 1000 : 1600;
+        return (Math.Clamp(maxW, 320, capW), Math.Clamp(maxH, 240, capH));
     }
 
     private void AutoResizeToMediaDimensions(double contentWidthPx, double contentHeightPx, double chromeDipX, double chromeDipY, double minDipW, double minDipH)
@@ -1151,7 +1331,7 @@ public sealed partial class PreviewWindow : Window
     private async Task LoadImageAsync(string filePath, FileDetailsInfo details, CancellationToken ct)
     {
         var (maxW, maxH) = _autoResizeToContent ? GetAutoResizeMaxDecodeBounds() : GetViewportPixelBounds();
-        var decoded = await ImagePreviewDecoder.DecodeAsync(filePath, maxW, maxH, ct);
+        var decoded = await ImagePreviewDecoder.DecodeAsync(filePath, maxW, maxH, ct, lowPower: _isEnergySaverActive);
         ct.ThrowIfCancellationRequested();
 
         ShowOnlyPanel(ImagePanel);
@@ -1481,8 +1661,8 @@ public sealed partial class PreviewWindow : Window
 
         WordPageContentStack.Children.Clear();
         var (maxW, maxH) = GetViewportPixelBounds();
-        int imgCapW = Math.Min(maxW, 1280);
-        int imgCapH = Math.Min(maxH, 960);
+        int imgCapW = Math.Min(maxW, _isEnergySaverActive ? 960 : 1280);
+        int imgCapH = Math.Min(maxH, _isEnergySaverActive ? 720 : 960);
 
         var borderBrush = Application.Current.Resources.TryGetValue("DividerStrokeColorDefaultBrush", out object? bObj) && bObj is Brush bb
             ? bb
@@ -1894,8 +2074,8 @@ public sealed partial class PreviewWindow : Window
         if (slide.MediaEntryPaths.Count > 0)
         {
             var (maxW, maxH) = GetViewportPixelBounds();
-            int imgCapW = Math.Min(maxW, 1280);
-            int imgCapH = Math.Min(maxH, slide.MediaEntryPaths.Count > 1 ? 420 : 680);
+            int imgCapW = Math.Min(maxW, _isEnergySaverActive ? 960 : 1280);
+            int imgCapH = Math.Min(maxH, slide.MediaEntryPaths.Count > 1 ? (_isEnergySaverActive ? 320 : 420) : (_isEnergySaverActive ? 540 : 680));
 
             int loaded = 0;
             foreach (var mediaPath in slide.MediaEntryPaths.Take(4))

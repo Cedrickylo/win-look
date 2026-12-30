@@ -1,5 +1,6 @@
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Windows.System.Power;
 using WinLook.Ipc;
 using WinLook.Logging;
 using WinLook.Services;
@@ -12,6 +13,7 @@ public partial class App : Application
     private SettingsService? _settings;
     private ShellExplorerService? _shellExplorer;
     private KeyboardHookService? _keyboardHook;
+    private EnergySaverMonitor? _energySaverMonitor;
     private PreviewCoordinator? _coordinator;
     private HostIpcClient? _ipcClient;
     private bool _exiting;
@@ -32,10 +34,29 @@ public partial class App : Application
     {
         _dispatcher = DispatcherQueue.GetForCurrentThread();
 
+        // Start Energy Saver monitoring before any window is created, waiting briefly (~150ms)
+        // for the initial GUID_ENERGY_SAVER_STATUS callback so startup immediately reflects live state.
+        _energySaverMonitor = new EnergySaverMonitor(action => _dispatcher.TryEnqueue(() => action()));
+        _energySaverMonitor.Start(initialWaitMs: 150);
+        try
+        {
+            _energySaverMonitor.SetWinRtEnergySaverOn(PowerManager.EnergySaverStatus == EnergySaverStatus.On);
+            PowerManager.EnergySaverStatusChanged += OnWinRtEnergySaverStatusChanged;
+        }
+        catch
+        {
+            // Ignore on environments where WinRT PowerManager is unavailable.
+        }
+
+        bool initialEnergySaver = _energySaverMonitor.IsEnergySaverActive;
+        ResourceOptimizer.SetEnergySaverMode(initialEnergySaver);
+
         _settings = new SettingsService();
         _shellExplorer = new ShellExplorerService();
         _keyboardHook = new KeyboardHookService(_dispatcher);
-        _coordinator = new PreviewCoordinator(_dispatcher, _keyboardHook, _shellExplorer, _settings);
+        _coordinator = new PreviewCoordinator(_dispatcher, _keyboardHook, _shellExplorer, _settings, initialEnergySaver);
+
+        _energySaverMonitor.EnergySaverChanged += (_, isActive) => ApplyEnergySaverState(isActive);
 
         _ipcClient = new HostIpcClient();
         _ipcClient.SettingsReceived += (_, settings) =>
@@ -60,6 +81,9 @@ public partial class App : Application
         _ipcClient.AppearanceChanged += (_, _) =>
             _dispatcher.TryEnqueue(() => _coordinator?.NotifySystemAppearanceChanged());
 
+        _ipcClient.EnergySaverChanged += (_, hostActive) =>
+            _dispatcher.TryEnqueue(() => ApplyEnergySaverState(hostActive || (_energySaverMonitor?.IsEnergySaverActive ?? false)));
+
         _ipcClient.ShutdownRequested += (_, _) =>
             _dispatcher.TryEnqueue(RequestExit);
 
@@ -73,11 +97,39 @@ public partial class App : Application
         _ = Task.Delay(1500).ContinueWith(_ => ResourceOptimizer.TrimMemoryToIdleBaseline(), TaskScheduler.Default);
     }
 
+    private void OnWinRtEnergySaverStatusChanged(object? sender, object e)
+    {
+        try
+        {
+            _energySaverMonitor?.SetWinRtEnergySaverOn(PowerManager.EnergySaverStatus == EnergySaverStatus.On);
+        }
+        catch
+        {
+            // Ignore transient WinRT errors.
+        }
+    }
+
+    private void ApplyEnergySaverState(bool isActive)
+    {
+        ResourceOptimizer.SetEnergySaverMode(isActive);
+        _coordinator?.SetEnergySaverActive(isActive);
+    }
+
     private void RequestExit()
     {
         if (_exiting) return;
         _exiting = true;
 
+        try
+        {
+            PowerManager.EnergySaverStatusChanged -= OnWinRtEnergySaverStatusChanged;
+        }
+        catch
+        {
+            // Ignore on exit.
+        }
+
+        _energySaverMonitor?.Dispose();
         _ipcClient?.Dispose();
         _coordinator?.Dispose();
         _keyboardHook?.Dispose();

@@ -21,6 +21,7 @@ public enum HostCommandType
     Resume = 3,
     AppearanceChanged = 4,
     Shutdown = 5,
+    EnergySaverChanged = 6,
 }
 
 public enum WorkerEventType
@@ -39,7 +40,8 @@ public sealed record QuickLookSettings(
 
 public sealed record HostToWorkerMessage(
     HostCommandType Type,
-    QuickLookSettings? Settings = null);
+    QuickLookSettings? Settings = null,
+    bool? BoolValue = null);
 
 public sealed record WorkerToHostMessage(
     WorkerEventType Type,
