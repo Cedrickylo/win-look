@@ -165,17 +165,20 @@ jobs:
           }
 
           $checksums = (Get-Content "dist\SHA256SUMS.txt" -Raw).Trim()
-          $footer = @"
-
-### Downloads
-- **Windows Installer (`WinLook-Setup-$version-x64.exe`)** — Recommended per-user Windows 11 dark-mode installer (no UAC required).
-- **Portable Archive (`WinLook-$version-win-x64-portable.zip`)** — Extract anywhere and run `WinLook.exe`.
-
-### SHA-256 Checksums
-``````text
-$checksums
-``````
-"@
+          $bt = [char]96
+          $fence = "$bt$bt$bt"
+          $footerLines = @(
+            "",
+            "### Downloads",
+            "- **Windows Installer (${bt}WinLook-Setup-$version-x64.exe${bt})** - Recommended per-user Windows 11 dark-mode installer (no UAC required).",
+            "- **Portable Archive (${bt}WinLook-$version-win-x64-portable.zip${bt})** - Extract anywhere and run ${bt}WinLook.exe${bt}.",
+            "",
+            "### SHA-256 Checksums",
+            "${fence}text",
+            $checksums,
+            $fence
+          )
+          $footer = $footerLines -join "`n"
 
           if ($hasChangelog) {
             $notes = $notes + "`n" + $footer
@@ -185,8 +188,6 @@ $checksums
 
           Set-Content -Path "dist\release-notes.md" -Value $notes -Encoding UTF8
           "has_changelog=$($hasChangelog.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-        env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
 
       - name: Create or update GitHub Release
         shell: pwsh
@@ -222,9 +223,7 @@ $checksums
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
           } else {
             Write-Host "Creating new release $tag..."
-            $createArgs = @(
-              "release", "create", $tag,
-              @files,
+            $createArgs = @("release", "create", $tag) + $files + @(
               "--title", "WinLook $tag",
               "--notes-file", "dist\release-notes.md"
             )
