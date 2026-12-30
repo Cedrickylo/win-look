@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug, crash, preview rendering glitch, or Keep Awake issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Select a file (e.g. .pdf / .xlsx / .png) in File Explorer
+        2. Press Spacebar
+        3. Observe '...'
+    validations:
+      required: true
+
+  - type: input
+    id: filetype
+    attributes:
+      label: File Type / Feature Area
+      description: e.g. PDF preview, Excel grid, Explorer tab detection, Keep Awake, Tray menu
+      placeholder: "e.g. .xlsx preview / File Explorer tabs"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Windows Version & WinLook Version
+      placeholder: "Windows 11 24H2 (x64) / WinLook v1.0.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Crash Log (Optional)
+      description: Paste any relevant lines from %LocalAppData%\WinLook\crash.log (redact any personal file paths or usernames before posting).
+      render: text

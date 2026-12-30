@@ -1,3 +1,8 @@
+param(
+    [string]$Version = "",
+    [switch]$RequireInstaller
+)
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
@@ -11,12 +16,21 @@ foreach ($d in @($pubDir, $stageHost, $stagePreview)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
+$versionProps = @()
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    $cleanVersion = $Version.TrimStart('v', 'V')
+    $numericVersion = ($cleanVersion -split '-')[0]
+    $versionProps += "-p:Version=$cleanVersion"
+    $versionProps += "-p:AssemblyVersion=$numericVersion.0"
+    $versionProps += "-p:FileVersion=$numericVersion.0"
+}
+
 try {
     # Publish each executable to its own staging folder so MSBuild never clobbers the other's artifacts.
-    dotnet publish src\WinLook.Host\WinLook.Host.csproj -c Release -r win-x64 -p:Platform=x64 -o $stageHost
+    dotnet publish src\WinLook.Host\WinLook.Host.csproj -c Release -r win-x64 -p:Platform=x64 @versionProps -o $stageHost
     if ($LASTEXITCODE) { throw "Host publish failed" }
 
-    dotnet publish src\WinLook\WinLook.csproj -c Release -r win-x64 -p:Platform=x64 -o $stagePreview
+    dotnet publish src\WinLook\WinLook.csproj -c Release -r win-x64 -p:Platform=x64 @versionProps -o $stagePreview
     if ($LASTEXITCODE) { throw "Preview worker publish failed" }
 
     # Merge into publish\x64 (Preview first, then Host).
@@ -74,9 +88,23 @@ Write-Host "TOTAL publish\x64: $totalMB MB across $($allFiles.Count) files"
 
 $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
 if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+if (-not (Test-Path $iscc)) { $iscc = "$env:ProgramFiles\Inno Setup 6\ISCC.exe" }
 if (-not (Test-Path $iscc)) {
+    $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $iscc = $cmd.Source }
+}
+
+if (-not (Test-Path $iscc)) {
+    if ($RequireInstaller) {
+        throw "Inno Setup compiler (ISCC.exe) not found."
+    }
     Write-Host "Inno Setup compiler (ISCC.exe) not found; skipping installer packaging."
 } else {
-    & $iscc installer\WinLook.iss
+    $isccArgs = @()
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        $isccArgs += "/DAppVersion=$($Version.TrimStart('v', 'V'))"
+    }
+    $isccArgs += "installer\WinLook.iss"
+    & $iscc @isccArgs
     if ($LASTEXITCODE) { throw "iscc failed" }
 }

@@ -1,0 +1,242 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0). Must match an existing git tag or will be created at HEAD.'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark release as a pre-release'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create release as a draft'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+
+          if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
+            throw "Invalid release tag '$tag'. Expected SemVer format like v1.0.0 or v1.1.0-beta.1."
+          }
+
+          $version = $tag.TrimStart('v', 'V')
+          $isPrerelease = ("${{ inputs.prerelease }}" -eq "true") -or ($version -match '-')
+          $isDraft = ("${{ inputs.draft }}" -eq "true")
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "draft=$($isDraft.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          Write-Host "Release Tag: $tag | Version: $version | Prerelease: $isPrerelease | Draft: $isDraft"
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Ensure Inno Setup 6.6+ is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Find-Iscc {
+            foreach ($p in @(
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $p) { return $p }
+            }
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            return $null
+          }
+
+          $needsInstall = $true
+          $iscc = Find-Iscc
+          if ($iscc) {
+            $ver = [Version](Get-Item $iscc).VersionInfo.FileVersion
+            Write-Host "Found Inno Setup at $iscc (version $ver)"
+            if ($ver -ge [Version]'6.6.0.0') {
+              $needsInstall = $false
+            }
+          }
+
+          if ($needsInstall) {
+            Write-Host "Installing Inno Setup 6.6+ via winget..."
+            winget install --id JRSoftware.InnoSetup --exact --silent --accept-package-agreements --accept-source-agreements --force
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "winget returned $LASTEXITCODE; trying Chocolatey fallback..."
+              choco upgrade innosetup -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup 6.6+" }
+            }
+
+            $iscc = Find-Iscc
+            if (-not $iscc) { throw "ISCC.exe not found after installation." }
+            $ver = [Version](Get-Item $iscc).VersionInfo.FileVersion
+            Write-Host "Installed Inno Setup version $ver at $iscc"
+            if ($ver -lt [Version]'6.6.0.0') {
+              throw "Inno Setup 6.6+ is required for dark wizard support, found $ver."
+            }
+          }
+
+      - name: Build, publish & package installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ steps.meta.outputs.version }}"
+
+          if (Test-Path dist) { Remove-Item dist -Recurse -Force }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+
+          .\installer\build.ps1 -Version $version -RequireInstaller
+
+          $installerPath = "dist\WinLook-Setup-$version-x64.exe"
+          if (-not (Test-Path $installerPath)) {
+            throw "Expected installer not found: $installerPath"
+          }
+
+          $portableZip = "dist\WinLook-$version-win-x64-portable.zip"
+          Compress-Archive -Path "publish\x64\*" -DestinationPath $portableZip -CompressionLevel Optimal
+
+          $artifacts = @($installerPath, $portableZip)
+          $checksumLines = foreach ($file in $artifacts) {
+            $hash = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $file -Leaf)"
+          }
+          $checksumLines | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding UTF8
+
+          Write-Host "Packaged release artifacts:"
+          Get-ChildItem dist | Format-Table Name, Length -AutoSize
+
+      - name: Generate release notes
+        id: notes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ steps.meta.outputs.version }}"
+          $escaped = [Regex]::Escape($version)
+          $notes = ""
+          $hasChangelog = $false
+
+          if (Test-Path CHANGELOG.md) {
+            $changelog = Get-Content CHANGELOG.md -Raw
+            $pattern = "(?ms)^##\s+\[$escaped\][^\r\n]*\r?\n(.*?)(?=^##\s+\[|\z)"
+            $match = [Regex]::Match($changelog, $pattern)
+            if ($match.Success) {
+              $notes = $match.Groups[1].Value.Trim()
+              $hasChangelog = -not [string]::IsNullOrWhiteSpace($notes)
+            }
+          }
+
+          $checksums = (Get-Content "dist\SHA256SUMS.txt" -Raw).Trim()
+          $footer = @"
+
+### Downloads
+- **Windows Installer (`WinLook-Setup-$version-x64.exe`)** — Recommended per-user Windows 11 dark-mode installer (no UAC required).
+- **Portable Archive (`WinLook-$version-win-x64-portable.zip`)** — Extract anywhere and run `WinLook.exe`.
+
+### SHA-256 Checksums
+``````text
+$checksums
+``````
+"@
+
+          if ($hasChangelog) {
+            $notes = $notes + "`n" + $footer
+          } else {
+            $notes = $footer.TrimStart()
+          }
+
+          Set-Content -Path "dist\release-notes.md" -Value $notes -Encoding UTF8
+          "has_changelog=$($hasChangelog.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
+          $isPrerelease = "${{ steps.meta.outputs.prerelease }}" -eq "true"
+          $isDraft = "${{ steps.meta.outputs.draft }}" -eq "true"
+          $hasChangelog = "${{ steps.notes.outputs.has_changelog }}" -eq "true"
+
+          $files = @(
+            "dist\WinLook-Setup-$version-x64.exe",
+            "dist\WinLook-$version-win-x64-portable.zip",
+            "dist\SHA256SUMS.txt"
+          )
+
+          $releaseExists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { $releaseExists = $true }
+
+          if ($releaseExists) {
+            Write-Host "Updating existing release $tag..."
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+
+            $editArgs = @("release", "edit", $tag, "--title", "WinLook $tag", "--notes-file", "dist\release-notes.md")
+            if ($isPrerelease) { $editArgs += "--prerelease" } else { $editArgs += "--prerelease=false" }
+            if ($isDraft) { $editArgs += "--draft" } else { $editArgs += "--draft=false" }
+            & gh @editArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            Write-Host "Creating new release $tag..."
+            $createArgs = @(
+              "release", "create", $tag,
+              @files,
+              "--title", "WinLook $tag",
+              "--notes-file", "dist\release-notes.md"
+            )
+            if (-not $hasChangelog) {
+              $createArgs += "--generate-notes"
+            }
+            if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+              $createArgs += @("--target", "${{ github.sha }}")
+            }
+            if ($isPrerelease) { $createArgs += "--prerelease" }
+            if ($isDraft) { $createArgs += "--draft" }
+
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }

@@ -1,6 +1,8 @@
 ; WinLook installer (Inno Setup 6.6+). Build: installer\build.ps1
 #define AppName "WinLook"
-#define AppVersion "1.0.0"
+#ifndef AppVersion
+  #define AppVersion "1.0.0"
+#endif
 #define AppExe "WinLook.exe"
 #define WorkerExe "WinLook.Preview.exe"
 #define SourceDir "..\publish\x64"

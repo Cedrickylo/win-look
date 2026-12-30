@@ -11,6 +11,7 @@ ARM64/
 [Ll]og/
 [Ll]ogs/
 publish/
+dist/
 artifacts/
 AppPackages/
 BundleArtifacts/
@@ -70,6 +71,3 @@ $RECYCLE.BIN/
 *.bak
 *.log
 *.cache
-
-publish/
-dist/
