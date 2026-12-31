@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- Single source of truth for WinLook's version across all .NET projects and installer builds. -->
+    <Version>1.1.0</Version>
+  </PropertyGroup>
+</Project>

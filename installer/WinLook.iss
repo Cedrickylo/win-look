@@ -1,7 +1,7 @@
 ; WinLook installer (Inno Setup 6.6+). Build: installer\build.ps1
 #define AppName "WinLook"
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #error "AppVersion must be provided (run installer\build.ps1 or pass /DAppVersion=x.y.z to ISCC)."
 #endif
 #define AppExe "WinLook.exe"
 #define WorkerExe "WinLook.Preview.exe"

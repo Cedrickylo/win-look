@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0). Leave blank to use the version from WinLook.Host.csproj.'
+        description: 'Release tag (e.g. v1.2.0). Leave blank to use the version from Directory.Build.props.'
         required: false
         default: ''
         type: string
@@ -40,10 +40,16 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolve release tag and version
+      - name: Resolve release tag and stamp version
         id: meta
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $propsPath = "Directory.Build.props"
+          if (-not (Test-Path $propsPath)) {
+            throw "Single-source version file not found: $propsPath"
+          }
+
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
             "${{ inputs.tag }}".Trim()
           } else {
@@ -51,30 +57,46 @@ jobs:
           }
 
           if ([string]::IsNullOrWhiteSpace($tag)) {
-            [xml]$csproj = Get-Content "src\WinLook.Host\WinLook.Host.csproj"
-            $projVersion = ($csproj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
+            [xml]$propsXml = Get-Content $propsPath -Raw
+            $projVersion = ($propsXml.Project.PropertyGroup.Version | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
             if ([string]::IsNullOrWhiteSpace($projVersion)) {
-              throw "No tag provided and could not read <Version> from src\WinLook.Host\WinLook.Host.csproj."
+              throw "No tag provided and could not read <Version> from $propsPath."
             }
-            $tag = "v$projVersion"
+            $tag = "v$($projVersion.Trim())"
           } elseif ($tag -notmatch '^[vV]') {
             $tag = "v$tag"
           }
 
           if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
-            throw "Invalid release tag '$tag'. Expected SemVer format like v1.0.0 or v1.1.0-beta.1."
+            throw "Invalid release tag '$tag'. Expected SemVer format like v1.2.0 or v1.2.0-beta.1."
           }
 
           $version = $tag.TrimStart('v', 'V')
           $isPrerelease = ("${{ inputs.prerelease }}" -eq "true") -or ($version -match '-')
           $isDraft = ("${{ inputs.draft }}" -eq "true")
 
+          # Stamp the resolved tag version into Directory.Build.props in the CI workspace only (never committed back).
+          [xml]$stampXml = Get-Content $propsPath -Raw
+          $versionNode = $stampXml.SelectSingleNode('/Project/PropertyGroup/Version')
+          if ($null -eq $versionNode) {
+            throw "Could not locate /Project/PropertyGroup/Version in $propsPath."
+          }
+          $versionNode.InnerText = $version
+          $stampXml.Save((Resolve-Path $propsPath).Path)
+
+          # Verify stamped value.
+          [xml]$verifyXml = Get-Content $propsPath -Raw
+          $stamped = ($verifyXml.SelectSingleNode('/Project/PropertyGroup/Version').InnerText).Trim()
+          if ($stamped -ne $version) {
+            throw "Failed to stamp version '$version' into $propsPath (found '$stamped')."
+          }
+
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "prerelease=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "draft=$($isDraft.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          Write-Host "Release Tag: $tag | Version: $version | Prerelease: $isPrerelease | Draft: $isDraft"
+          Write-Host "Release Tag: $tag | Stamped Version: $version | Prerelease: $isPrerelease | Draft: $isDraft"
 
       - name: Setup .NET 11 SDK
         uses: actions/setup-dotnet@v4
@@ -222,19 +244,32 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.meta.outputs.tag }}"
           $version = "${{ steps.meta.outputs.version }}"
           $escaped = [Regex]::Escape($version)
           $notes = ""
-          $hasChangelog = $false
+          $notesSource = "auto"
 
           if (Test-Path CHANGELOG.md) {
             $changelog = Get-Content CHANGELOG.md -Raw
             $pattern = "(?ms)^##\s+\[$escaped\][^\r\n]*\r?\n(.*?)(?=^##\s+\[|\z)"
             $match = [Regex]::Match($changelog, $pattern)
             if ($match.Success) {
-              $notes = $match.Groups[1].Value.Trim()
-              $hasChangelog = -not [string]::IsNullOrWhiteSpace($notes)
+              $candidate = $match.Groups[1].Value.Trim()
+              if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+                $notes = $candidate
+                $notesSource = "changelog"
+              }
             }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            Write-Host "No CHANGELOG.md entry found for [$version]; generating notes from Git history..."
+            $generatedLines = & .\scripts\generate-release-notes.ps1 -CurrentTag $tag -TargetRef HEAD
+            $notes = ($generatedLines -join "`n").Trim()
+            $notesSource = "auto"
+          } else {
+            Write-Host "Using curated release notes from CHANGELOG.md for [$version]."
           }
 
           $checksums = (Get-Content "dist\SHA256SUMS.txt" -Raw).Trim()
@@ -252,15 +287,10 @@ jobs:
             $fence
           )
           $footer = $footerLines -join "`n"
-
-          if ($hasChangelog) {
-            $notes = $notes + "`n" + $footer
-          } else {
-            $notes = $footer.TrimStart()
-          }
+          $notes = $notes + "`n" + $footer
 
           Set-Content -Path "dist\release-notes.md" -Value $notes -Encoding UTF8
-          "has_changelog=$($hasChangelog.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "notes_source=$notesSource" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Create or update GitHub Release
         shell: pwsh
@@ -272,7 +302,6 @@ jobs:
           $version = "${{ steps.meta.outputs.version }}"
           $isPrerelease = "${{ steps.meta.outputs.prerelease }}" -eq "true"
           $isDraft = "${{ steps.meta.outputs.draft }}" -eq "true"
-          $hasChangelog = "${{ steps.notes.outputs.has_changelog }}" -eq "true"
 
           $files = @(
             "dist\WinLook-Setup-$version-x64.exe",
@@ -300,9 +329,6 @@ jobs:
               "--title", "WinLook $tag",
               "--notes-file", "dist\release-notes.md"
             )
-            if (-not $hasChangelog) {
-              $createArgs += "--generate-notes"
-            }
             if ("${{ github.event_name }}" -eq "workflow_dispatch") {
               $createArgs += @("--target", "${{ github.sha }}")
             }

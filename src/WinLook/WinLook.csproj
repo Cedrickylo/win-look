@@ -29,7 +29,6 @@
 
     <AssemblyName>WinLook.Preview</AssemblyName>
     <RootNamespace>WinLook</RootNamespace>
-    <Version>1.1.0</Version>
     <Product>WinLook</Product>
     <Description>Isolated Spacebar Quick Preview worker for WinLook.</Description>
   </PropertyGroup>

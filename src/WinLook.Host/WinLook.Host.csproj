@@ -24,7 +24,6 @@
 
     <AssemblyName>WinLook</AssemblyName>
     <RootNamespace>WinLook.Host</RootNamespace>
-    <Version>1.1.0</Version>
     <Product>WinLook</Product>
     <Description>Lightweight Windows 11 Keep Awake and Spacebar Quick Preview tray host.</Description>
   </PropertyGroup>
