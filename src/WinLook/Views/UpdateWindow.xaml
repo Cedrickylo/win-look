@@ -55,7 +55,7 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
+                <RowDefinition x:Name="ReleaseNotesRow" Height="*" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
@@ -389,6 +389,7 @@
                 Grid.Column="1"
                 Content="Skip This Version"
                 Visibility="Collapsed"
+                ToolTipService.ToolTip="Mute notifications for this version"
                 Click="SkipVersionButton_Click" />
 
             <Button

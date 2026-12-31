@@ -12,6 +12,7 @@ ARM64/
 [Ll]ogs/
 publish/
 dist/
+installer/prereqs/
 artifacts/
 AppPackages/
 BundleArtifacts/

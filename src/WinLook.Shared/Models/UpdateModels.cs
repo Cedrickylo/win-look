@@ -56,4 +56,6 @@ public sealed record UpdateWindowPayload(
     UpdateSettings Settings,
     UpdateProgressInfo? Progress = null,
     bool FocusSettings = false,
-    bool AutoStartDownload = false);
+    bool AutoStartDownload = false,
+    int? AnchorX = null,
+    int? AnchorY = null);

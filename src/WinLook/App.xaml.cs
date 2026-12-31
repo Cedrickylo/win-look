@@ -145,32 +145,47 @@ public partial class App : Application
     {
         if (_exiting) return;
 
-        if (_updateWindow is null)
+        try
         {
-            var win = new UpdateWindow(_energySaverMonitor?.IsEnergySaverActive ?? false);
-            win.CheckRequested += (_, _) =>
-                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestUpdateCheck));
-            win.StartDownloadRequested += (_, _) =>
-                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestStartDownload));
-            win.CancelDownloadRequested += (_, _) =>
-                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestCancelDownload));
-            win.SkipVersionRequested += (_, version) =>
-                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestSkipVersion, StringValue: version));
-            win.SettingsChanged += (_, updSettings) =>
-                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.UpdateSettingsChanged, UpdateSettings: updSettings));
-            win.WindowDismissed += (_, _) =>
+            if (bringToFront)
             {
-                if (_updateWindow == win)
-                {
-                    _updateWindow = null;
-                }
-                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.UpdateWindowClosed));
-                ResourceOptimizer.TrimMemoryToIdleBaseline();
-            };
-            _updateWindow = win;
-        }
+                ResourceOptimizer.SetEfficiencyMode(false);
+            }
 
-        _updateWindow.ApplyPayload(payload, bringToFront);
+            if (_updateWindow is null)
+            {
+                var win = new UpdateWindow(_energySaverMonitor?.IsEnergySaverActive ?? false);
+                win.CheckRequested += (_, _) =>
+                    _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestUpdateCheck));
+                win.StartDownloadRequested += (_, _) =>
+                    _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestStartDownload));
+                win.CancelDownloadRequested += (_, _) =>
+                    _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestCancelDownload));
+                win.SkipVersionRequested += (_, version) =>
+                    _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestSkipVersion, StringValue: version));
+                win.SettingsChanged += (_, updSettings) =>
+                    _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.UpdateSettingsChanged, UpdateSettings: updSettings));
+                win.WindowDismissed += (_, _) =>
+                {
+                    if (_updateWindow == win)
+                    {
+                        _updateWindow = null;
+                    }
+                    _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.UpdateWindowClosed));
+                    ResourceOptimizer.SetEfficiencyMode(true);
+                    ResourceOptimizer.TrimMemoryToIdleBaseline();
+                };
+                _updateWindow = win;
+            }
+
+            _updateWindow.ApplyPayload(payload, bringToFront);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log("Preview.ShowOrUpdateUpdateWindow", ex);
+            try { _updateWindow?.Close(); } catch { }
+            _updateWindow = null;
+        }
     }
 
     private void OnWinRtEnergySaverStatusChanged(object? sender, object e)

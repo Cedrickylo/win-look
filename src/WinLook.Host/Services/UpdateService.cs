@@ -28,6 +28,11 @@ public sealed class UpdateService : IDisposable
     private static readonly TimeSpan MinTimerInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan OnlineReconnectSettleDelay = TimeSpan.FromSeconds(5);
 
+    private static readonly string PendingUpdateCachePath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "WinLook",
+        "pending-update.json");
+
     private readonly SettingsService _settings;
     private readonly UpdateInstaller _installer;
     private readonly Action<Action> _dispatchToUi;
@@ -35,6 +40,8 @@ public sealed class UpdateService : IDisposable
     private readonly object _gate = new();
     private readonly string _currentVersion;
     private readonly string _userAgent;
+
+    private Func<(int X, int Y)?>? _trayAnchorProvider;
 
     private Timer? _scheduleTimer;
     private CancellationTokenSource? _downloadCts;
@@ -90,9 +97,16 @@ public sealed class UpdateService : IDisposable
         _userAgent = $"WinLook/{_currentVersion}";
     }
 
+    public void SetTrayAnchorProvider(Func<(int X, int Y)?> provider)
+    {
+        _trayAnchorProvider = provider;
+    }
+
     public void Start()
     {
         _ = Task.Delay(5000).ContinueWith(_ => UpdateInstaller.CleanupStaleUpdates(), TaskScheduler.Default);
+
+        LoadCachedPendingUpdate();
 
         lock (_gate)
         {
@@ -147,10 +161,25 @@ public sealed class UpdateService : IDisposable
         ApplyScheduleChange();
     }
 
-    public void OpenUpdateWindow(bool focusSettings = false, bool triggerCheckIfIdle = false, bool autoStartDownload = false)
+    public void OpenUpdateWindow(
+        bool focusSettings = false,
+        bool triggerCheckIfIdle = false,
+        bool autoStartDownload = false,
+        int? anchorX = null,
+        int? anchorY = null)
     {
         bool shouldCheck = false;
         UpdateWindowPayload payload;
+
+        if (anchorX is null || anchorY is null)
+        {
+            var resolvedAnchor = _trayAnchorProvider?.Invoke();
+            if (resolvedAnchor is { } pt)
+            {
+                anchorX ??= pt.X;
+                anchorY ??= pt.Y;
+            }
+        }
 
         lock (_gate)
         {
@@ -161,7 +190,7 @@ public sealed class UpdateService : IDisposable
                 _currentProgress = new UpdateProgressInfo(UpdateCheckState.Checking, 0, 0, 0, "Checking GitHub Releases...");
             }
 
-            payload = BuildPayloadLocked(focusSettings, autoStartDownload);
+            payload = BuildPayloadLocked(focusSettings, autoStartDownload, anchorX, anchorY);
         }
 
         _dispatchToUi(() => OpenUpdateWindowRequested?.Invoke(this, payload));
@@ -176,9 +205,9 @@ public sealed class UpdateService : IDisposable
         }
     }
 
-    public void CheckForUpdatesManual()
+    public void CheckForUpdatesManual(int? anchorX = null, int? anchorY = null)
     {
-        OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: true);
+        OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: true, anchorX: anchorX, anchorY: anchorY);
     }
 
     public void SkipVersion(string? version)
@@ -507,6 +536,15 @@ public sealed class UpdateService : IDisposable
                 }
             }
 
+            if (isNewer)
+            {
+                SaveCachedPendingUpdate(releaseInfo);
+            }
+            else
+            {
+                ClearCachedPendingUpdate();
+            }
+
             RaiseStateAndPayloadChanged();
 
             if (openWindow)
@@ -726,13 +764,101 @@ public sealed class UpdateService : IDisposable
         }
     }
 
-    private UpdateWindowPayload BuildPayloadLocked(bool focusSettings = false, bool autoStartDownload = false) => new(
+    private UpdateWindowPayload BuildPayloadLocked(
+        bool focusSettings = false,
+        bool autoStartDownload = false,
+        int? anchorX = null,
+        int? anchorY = null) => new(
         State: _state,
         Release: _latestRelease,
         Settings: _settings.GetUpdateSettings(),
         Progress: _currentProgress,
         FocusSettings: focusSettings,
-        AutoStartDownload: autoStartDownload);
+        AutoStartDownload: autoStartDownload,
+        AnchorX: anchorX,
+        AnchorY: anchorY);
+
+    private void LoadCachedPendingUpdate()
+    {
+        try
+        {
+            if (!File.Exists(PendingUpdateCachePath)) return;
+
+            byte[] bytes = File.ReadAllBytes(PendingUpdateCachePath);
+            var cached = JsonSerializer.Deserialize(bytes, GitHubReleaseJsonContext.Default.UpdateReleaseInfo);
+            if (cached is null || string.IsNullOrWhiteSpace(cached.LatestVersion))
+            {
+                ClearCachedPendingUpdate();
+                return;
+            }
+
+            if (!IsNewerVersion(cached.LatestVersion, _currentVersion))
+            {
+                ClearCachedPendingUpdate();
+                return;
+            }
+
+            bool isPortable = UpdateInstaller.IsPortableInstallation();
+            var hydrated = cached with
+            {
+                CurrentVersion = _currentVersion,
+                IsPortableMode = isPortable,
+                IsUpdateAvailable = true,
+            };
+
+            lock (_gate)
+            {
+                if (_latestRelease is null)
+                {
+                    _latestRelease = hydrated;
+                    _state = UpdateCheckState.UpdateAvailable;
+                }
+            }
+
+            RaiseStateAndPayloadChanged();
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log("UpdateService.LoadCache", ex);
+            ClearCachedPendingUpdate();
+        }
+    }
+
+    private static void SaveCachedPendingUpdate(UpdateReleaseInfo release)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(PendingUpdateCachePath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            byte[] json = JsonSerializer.SerializeToUtf8Bytes(release, GitHubReleaseJsonContext.Default.UpdateReleaseInfo);
+            string tempPath = PendingUpdateCachePath + ".tmp";
+            File.WriteAllBytes(tempPath, json);
+            File.Move(tempPath, PendingUpdateCachePath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log("UpdateService.SaveCache", ex);
+        }
+    }
+
+    private static void ClearCachedPendingUpdate()
+    {
+        try
+        {
+            if (File.Exists(PendingUpdateCachePath))
+            {
+                File.Delete(PendingUpdateCachePath);
+            }
+        }
+        catch
+        {
+            // Ignore best-effort cache cleanup failure.
+        }
+    }
 
     private void RaiseStateAndPayloadChanged()
     {
@@ -799,11 +925,18 @@ public sealed class UpdateService : IDisposable
         }
         else
         {
+            // In-app updates run while online, so prefer the compact online installer over the large offline bundle.
             target = assets.FirstOrDefault(a =>
                 !string.IsNullOrEmpty(a.Name)
                 && a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
                 && a.Name.Contains("Setup", StringComparison.OrdinalIgnoreCase)
-                && a.Name.Contains(archToken, StringComparison.OrdinalIgnoreCase))
+                && a.Name.Contains(archToken, StringComparison.OrdinalIgnoreCase)
+                && !a.Name.Contains("offline", StringComparison.OrdinalIgnoreCase))
+                ?? assets.FirstOrDefault(a =>
+                    !string.IsNullOrEmpty(a.Name)
+                    && a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    && a.Name.Contains(archToken, StringComparison.OrdinalIgnoreCase)
+                    && !a.Name.Contains("offline", StringComparison.OrdinalIgnoreCase))
                 ?? assets.FirstOrDefault(a =>
                     !string.IsNullOrEmpty(a.Name)
                     && a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
@@ -929,6 +1062,7 @@ internal sealed class GitHubAssetDto
 }
 
 [JsonSerializable(typeof(GitHubReleaseDto))]
+[JsonSerializable(typeof(UpdateReleaseInfo))]
 internal sealed partial class GitHubReleaseJsonContext : JsonSerializerContext
 {
 }

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -12,6 +13,7 @@ using Windows.System;
 using Windows.UI;
 using Windows.UI.ViewManagement;
 using WinLook.Interop;
+using WinLook.Logging;
 using WinLook.Models;
 using WinLook.Services;
 using WinRT.Interop;
@@ -19,18 +21,22 @@ using WinRT.Interop;
 namespace WinLook.Views;
 
 /// <summary>
-/// Native Windows 11 WinUI 3 Updates &amp; Release Notes window with Mica backdrop,
-/// dark/light theme sync, formatted GitHub release notes, update settings, and auto-update progress.
+/// Native Windows 11 WinUI 3 Updates &amp; Release Notes window with Mica Alt backdrop,
+/// tray-relative positioning, dark/light theme sync, formatted GitHub release notes,
+/// update settings, and auto-update progress.
 /// </summary>
 public sealed partial class UpdateWindow : Window
 {
-    private const int DefaultDipWidth = 560;
+    private const int DefaultDipWidth = 540;
     private const int DefaultDipHeight = 620;
+    private const int CompactSettingsDipHeight = 450;
     private const int MinDipWidth = 460;
-    private const int MinDipHeight = 480;
+    private const int MinDipHeight = 400;
+    private const int TrayAnchorMarginDip = 12;
     private const string DefaultReleasesUrl = "https://github.com/Cedrickylo/win-look/releases";
 
     private readonly UISettings _uiSettings = new();
+    private readonly AccessibilitySettings _accessibilitySettings = new();
     private readonly nint _hwnd;
     private readonly AppWindow _appWindow;
     private readonly OverlappedPresenter _presenter;
@@ -40,6 +46,8 @@ public sealed partial class UpdateWindow : Window
     private bool _suppressSettingsEvents;
     private bool _isEnergySaverActive;
     private bool _isClosing;
+    private bool _hasPositioned;
+    private bool _isCompactLayout;
 
     public event EventHandler? CheckRequested;
     public event EventHandler? StartDownloadRequested;
@@ -61,7 +69,6 @@ public sealed partial class UpdateWindow : Window
         ConfigureWindowChrome();
         ApplyAppIcon();
         ApplySystemVisualSettings();
-        CenterOnCurrentMonitor();
 
         _uiSettings.ColorValuesChanged += OnUiSettingsChanged;
         _uiSettings.AdvancedEffectsEnabledChanged += OnUiSettingsChanged;
@@ -80,10 +87,20 @@ public sealed partial class UpdateWindow : Window
 
         UpdateVisualState(payload);
 
+        bool compactLayout = payload.Release is null;
+        if (bringToFront || !_hasPositioned || _isCompactLayout != compactLayout)
+        {
+            _isCompactLayout = compactLayout;
+            _hasPositioned = true;
+            PositionRelativeToTrayAnchor(payload.AnchorX, payload.AnchorY, compactLayout);
+        }
+
         if (bringToFront)
         {
+            ApplySystemVisualSettings();
+            _appWindow.Show(true);
             Activate();
-            NativeMethods.SetForegroundWindow(_hwnd);
+            ForceActivateWindow(_hwnd);
         }
     }
 
@@ -240,6 +257,7 @@ public sealed partial class UpdateWindow : Window
         // Release notes content
         if (release is not null)
         {
+            ReleaseNotesRow.Height = new GridLength(1, GridUnitType.Star);
             ReleaseNotesCard.Visibility = Visibility.Visible;
             ReleaseNotesHeaderText.Text = release.IsUpdateAvailable
                 ? $"What's New in {release.TagName}"
@@ -255,6 +273,7 @@ public sealed partial class UpdateWindow : Window
         }
         else
         {
+            ReleaseNotesRow.Height = GridLength.Auto;
             ReleaseNotesCard.Visibility = Visibility.Collapsed;
         }
 
@@ -291,6 +310,7 @@ public sealed partial class UpdateWindow : Window
             PrimaryActionButton.IsEnabled = true;
             PrimaryActionButton.Content = "Download & Update";
             SecondaryButton.Content = "Later";
+            ToolTipService.SetToolTip(SecondaryButton, "Close for now — reopen anytime from 'Update Available' in the tray menu");
             SecondaryButton.IsEnabled = true;
         }
         else if (isUpdateReady)
@@ -298,6 +318,7 @@ public sealed partial class UpdateWindow : Window
             PrimaryActionButton.IsEnabled = true;
             PrimaryActionButton.Content = "Open Release";
             SecondaryButton.Content = "Later";
+            ToolTipService.SetToolTip(SecondaryButton, "Close for now — reopen anytime from 'Update Available' in the tray menu");
             SecondaryButton.IsEnabled = true;
         }
         else
@@ -305,6 +326,7 @@ public sealed partial class UpdateWindow : Window
             PrimaryActionButton.IsEnabled = true;
             PrimaryActionButton.Content = state is UpdateCheckState.Offline or UpdateCheckState.Error ? "Retry" : "Check Now";
             SecondaryButton.Content = "Close";
+            ToolTipService.SetToolTip(SecondaryButton, null);
             SecondaryButton.IsEnabled = true;
         }
     }
@@ -503,8 +525,19 @@ public sealed partial class UpdateWindow : Window
 
     private unsafe void ConfigureWindowChrome()
     {
-        ExtendsContentIntoTitleBar = true;
-        SetTitleBar(AppTitleBar);
+        try
+        {
+            ExtendsContentIntoTitleBar = true;
+            if (AppWindowTitleBar.IsCustomizationSupported())
+            {
+                _appWindow.TitleBar.ExtendsContentIntoTitleBar = true;
+            }
+            SetTitleBar(AppTitleBar);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log("UpdateWindow.ConfigureChrome", ex);
+        }
 
         _presenter.IsMinimizable = false;
         _presenter.IsMaximizable = false;
@@ -534,23 +567,65 @@ public sealed partial class UpdateWindow : Window
         }
     }
 
-    private void CenterOnCurrentMonitor()
+    private void PositionRelativeToTrayAnchor(int? anchorX, int? anchorY, bool compactHeight)
     {
-        double scale = GetDpiScale();
+        nint hMon = anchorX.HasValue && anchorY.HasValue
+            ? NativeMethods.MonitorFromPoint(new NativeMethods.POINT { X = anchorX.Value, Y = anchorY.Value }, NativeMethods.MONITOR_DEFAULTTONEAREST)
+            : NativeMethods.MonitorFromWindow(_hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
+
+        double scale = GetEffectiveDpiScale(hMon);
         int width = (int)Math.Round(DefaultDipWidth * scale);
-        int height = (int)Math.Round(DefaultDipHeight * scale);
+        int height = (int)Math.Round((compactHeight ? CompactSettingsDipHeight : DefaultDipHeight) * scale);
+        int margin = (int)Math.Round(TrayAnchorMarginDip * scale);
+
         _presenter.PreferredMinimumWidth = (int)Math.Round(MinDipWidth * scale);
         _presenter.PreferredMinimumHeight = (int)Math.Round(MinDipHeight * scale);
 
-        nint hMon = NativeMethods.MonitorFromWindow(_hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
         var mi = new NativeMethods.MONITORINFO { cbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>() };
         if (NativeMethods.GetMonitorInfoW(hMon, ref mi))
         {
+            var mon = mi.rcMonitor;
             var work = mi.rcWork;
-            width = Math.Min(width, (int)(work.Width * 0.90));
-            height = Math.Min(height, (int)(work.Height * 0.90));
-            int x = work.Left + Math.Max(0, (work.Width - width) / 2);
-            int y = work.Top + Math.Max(0, (work.Height - height) / 2);
+            width = Math.Min(width, Math.Max(360, work.Width - (margin * 2)));
+            height = Math.Min(height, Math.Max(320, work.Height - (margin * 2)));
+
+            int minX = work.Left + margin;
+            int maxX = Math.Max(minX, work.Right - width - margin);
+            int minY = work.Top + margin;
+            int maxY = Math.Max(minY, work.Bottom - height - margin);
+
+            int x;
+            int y;
+
+            bool taskbarTop = work.Top > mon.Top;
+            bool taskbarLeft = work.Left > mon.Left;
+            bool taskbarRight = work.Right < mon.Right;
+
+            if (taskbarTop)
+            {
+                x = anchorX.HasValue ? anchorX.Value - (width / 2) : maxX;
+                y = minY;
+            }
+            else if (taskbarLeft)
+            {
+                x = minX;
+                y = anchorY.HasValue ? anchorY.Value - (height / 2) : maxY;
+            }
+            else if (taskbarRight)
+            {
+                x = maxX;
+                y = anchorY.HasValue ? anchorY.Value - (height / 2) : maxY;
+            }
+            else
+            {
+                // Standard bottom taskbar: anchor right edge near tray icon / bottom-right corner consistently.
+                x = anchorX.HasValue ? anchorX.Value - (width / 2) : maxX;
+                y = maxY;
+            }
+
+            x = Math.Clamp(x, minX, maxX);
+            y = Math.Clamp(y, minY, maxY);
+
             _appWindow.MoveAndResize(new RectInt32(x, y, width, height));
         }
         else
@@ -559,10 +634,47 @@ public sealed partial class UpdateWindow : Window
         }
     }
 
-    private double GetDpiScale()
+    private double GetEffectiveDpiScale(nint hMonitor)
     {
+        if (hMonitor != 0
+            && NativeMethods.GetDpiForMonitor(hMonitor, NativeMethods.MDT_EFFECTIVE_DPI, out uint monDpiX, out _) == 0
+            && monDpiX >= 96)
+        {
+            return monDpiX / 96.0;
+        }
+
         uint dpi = NativeMethods.GetDpiForWindow(_hwnd);
         return dpi >= 96 ? dpi / 96.0 : 1.0;
+    }
+
+    private static void ForceActivateWindow(nint hwnd)
+    {
+        NativeMethods.ShowWindow(hwnd, NativeMethods.SW_SHOW);
+        NativeMethods.BringWindowToTop(hwnd);
+        if (NativeMethods.SetForegroundWindow(hwnd) && NativeMethods.GetForegroundWindow() == hwnd)
+        {
+            return;
+        }
+
+        nint fgHwnd = NativeMethods.GetForegroundWindow();
+        if (fgHwnd == 0 || fgHwnd == hwnd) return;
+
+        uint fgThread = NativeMethods.GetWindowThreadProcessId(fgHwnd, out _);
+        uint curThread = NativeMethods.GetCurrentThreadId();
+        bool attached = fgThread != 0 && fgThread != curThread && NativeMethods.AttachThreadInput(curThread, fgThread, true);
+        try
+        {
+            NativeMethods.BringWindowToTop(hwnd);
+            NativeMethods.SetForegroundWindow(hwnd);
+            NativeMethods.SetFocus(hwnd);
+        }
+        finally
+        {
+            if (attached)
+            {
+                NativeMethods.AttachThreadInput(curThread, fgThread, false);
+            }
+        }
     }
 
     private void OnUiSettingsChanged(UISettings sender, object args)
@@ -570,39 +682,67 @@ public sealed partial class UpdateWindow : Window
         DispatcherQueue.TryEnqueue(ApplySystemVisualSettings);
     }
 
+    private bool IsHighContrastEnabled()
+    {
+        try
+        {
+            return _accessibilitySettings.HighContrast;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private unsafe void ApplySystemVisualSettings()
     {
         if (_isClosing) return;
 
         bool isDark = ReadWindowsIsDarkAppMode();
-        bool useMica = ReadWindowsTransparencyEnabled();
-
         RootGrid.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
 
         int useDarkImmersive = isDark ? 1 : 0;
         NativeMethods.DwmSetWindowAttribute(_hwnd, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, &useDarkImmersive, sizeof(int));
 
-        var titleBar = _appWindow.TitleBar;
-        titleBar.ButtonBackgroundColor = Colors.Transparent;
-        titleBar.ButtonInactiveBackgroundColor = Colors.Transparent;
-        titleBar.ButtonForegroundColor = isDark ? Color.FromArgb(255, 240, 240, 240) : Color.FromArgb(255, 28, 28, 28);
-        titleBar.ButtonHoverForegroundColor = isDark ? Colors.White : Colors.Black;
-        titleBar.ButtonHoverBackgroundColor = isDark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(16, 0, 0, 0);
-
-        if (useMica)
+        if (AppWindowTitleBar.IsCustomizationSupported())
         {
-            if (SystemBackdrop is not MicaBackdrop)
+            var titleBar = _appWindow.TitleBar;
+            titleBar.ButtonBackgroundColor = Colors.Transparent;
+            titleBar.ButtonInactiveBackgroundColor = Colors.Transparent;
+            titleBar.ButtonForegroundColor = isDark ? Color.FromArgb(255, 240, 240, 240) : Color.FromArgb(255, 28, 28, 28);
+            titleBar.ButtonInactiveForegroundColor = isDark ? Color.FromArgb(255, 160, 160, 160) : Color.FromArgb(255, 110, 110, 110);
+            titleBar.ButtonHoverForegroundColor = isDark ? Colors.White : Colors.Black;
+            titleBar.ButtonHoverBackgroundColor = isDark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(16, 0, 0, 0);
+            titleBar.ButtonPressedForegroundColor = isDark ? Color.FromArgb(255, 215, 215, 215) : Color.FromArgb(255, 50, 50, 50);
+            titleBar.ButtonPressedBackgroundColor = isDark ? Color.FromArgb(16, 255, 255, 255) : Color.FromArgb(24, 0, 0, 0);
+        }
+
+        if (IsHighContrastEnabled())
+        {
+            SystemBackdrop = null;
+            SolidFallbackLayer.Opacity = 0;
+            SolidFallbackLayer.Background = null;
+            RootGrid.Background = null;
+            return;
+        }
+
+        RootGrid.Background = new SolidColorBrush(Colors.Transparent);
+        SolidFallbackLayer.Background = new SolidColorBrush(isDark
+            ? Color.FromArgb(255, 32, 32, 32)
+            : Color.FromArgb(255, 243, 243, 243));
+
+        bool useMicaAlt = ReadWindowsTransparencyEnabled() && MicaController.IsSupported();
+        if (useMicaAlt)
+        {
+            if (SystemBackdrop is not MicaBackdrop mica || mica.Kind != MicaKind.BaseAlt)
             {
-                SystemBackdrop = new MicaBackdrop();
+                SystemBackdrop = new MicaBackdrop { Kind = MicaKind.BaseAlt };
             }
             SolidFallbackLayer.Opacity = 0;
         }
         else
         {
             SystemBackdrop = null;
-            SolidFallbackLayer.Background = new SolidColorBrush(isDark
-                ? Color.FromArgb(255, 32, 32, 32)
-                : Color.FromArgb(255, 243, 243, 243));
             SolidFallbackLayer.Opacity = 1;
         }
     }
@@ -627,17 +767,18 @@ public sealed partial class UpdateWindow : Window
     {
         if (_isEnergySaverActive || ResourceOptimizer.IsEnergySaverMode) return false;
 
+        bool regTransparency = true;
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", writable: false);
             if (key?.GetValue("EnableTransparency") is int enableTransparency)
             {
-                return enableTransparency != 0;
+                regTransparency = enableTransparency != 0;
             }
         }
         catch { }
 
-        return _uiSettings.AdvancedEffectsEnabled;
+        return regTransparency && _uiSettings.AdvancedEffectsEnabled;
     }
 
     private void OnWindowClosed(object sender, WindowEventArgs args)

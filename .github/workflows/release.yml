@@ -219,17 +219,22 @@ jobs:
           if (Test-Path dist) { Remove-Item dist -Recurse -Force }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
 
-          .\installer\build.ps1 -Version $version -RequireInstaller
+          .\installer\build.ps1 -Version $version -BuildMode All -RequireInstaller
 
-          $installerPath = "dist\WinLook-Setup-$version-x64.exe"
-          if (-not (Test-Path $installerPath)) {
-            throw "Expected installer not found: $installerPath"
+          $onlineInstallerPath = "dist\WinLook-Setup-$version-x64.exe"
+          if (-not (Test-Path $onlineInstallerPath)) {
+            throw "Expected online installer not found: $onlineInstallerPath"
+          }
+
+          $offlineInstallerPath = "dist\WinLook-Setup-$version-x64-Offline.exe"
+          if (-not (Test-Path $offlineInstallerPath)) {
+            throw "Expected offline installer not found: $offlineInstallerPath"
           }
 
           $portableZip = "dist\WinLook-$version-win-x64-portable.zip"
           Compress-Archive -Path "publish\x64\*" -DestinationPath $portableZip -CompressionLevel Optimal
 
-          $artifacts = @($installerPath, $portableZip)
+          $artifacts = @($onlineInstallerPath, $offlineInstallerPath, $portableZip)
           $checksumLines = foreach ($file in $artifacts) {
             $hash = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $(Split-Path $file -Leaf)"
@@ -278,7 +283,8 @@ jobs:
           $footerLines = @(
             "",
             "### Downloads",
-            "- **Windows Installer (${bt}WinLook-Setup-$version-x64.exe${bt})** - Recommended per-user Windows 11 dark-mode installer (no UAC required).",
+            "- **Windows Online Installer (${bt}WinLook-Setup-$version-x64.exe${bt})** - Compact per-user Windows 11 dark-mode installer (automatically installs missing .NET 11 / Windows App Runtime prerequisites via ${bt}winget${bt}).",
+            "- **Windows Offline Installer (${bt}WinLook-Setup-$version-x64-Offline.exe${bt})** - Standalone installer with Microsoft .NET 11 Runtime and Windows App Runtime bundled for offline installation.",
             "- **Portable Archive (${bt}WinLook-$version-win-x64-portable.zip${bt})** - Extract anywhere and run ${bt}WinLook.exe${bt}.",
             "",
             "### SHA-256 Checksums",
@@ -305,6 +311,7 @@ jobs:
 
           $files = @(
             "dist\WinLook-Setup-$version-x64.exe",
+            "dist\WinLook-Setup-$version-x64-Offline.exe",
             "dist\WinLook-$version-win-x64-portable.zip",
             "dist\SHA256SUMS.txt"
           )

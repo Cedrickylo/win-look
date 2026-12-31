@@ -65,6 +65,7 @@ public sealed unsafe class TrayIconService : IDisposable
     private nint _hIcon;
     private bool _iconAdded;
     private bool _disposed;
+    private (int X, int Y)? _lastTrayMenuPoint;
 
     public TrayIconService()
     {
@@ -93,8 +94,30 @@ public sealed unsafe class TrayIconService : IDisposable
         _keepAwake.StateChanged += OnKeepAwakeStateChanged;
         _supervisor.StatusChanged += OnWorkerStatusChanged;
         _updates.StateChanged += OnUpdateStateChanged;
+        _updates.SetTrayAnchorProvider(GetTrayAnchorPoint);
 
         AddOrUpdateTrayIcon();
+    }
+
+    public (int X, int Y)? GetTrayAnchorPoint()
+    {
+        if (_hwnd != 0 && _iconAdded)
+        {
+            var id = new HostNativeMethods.NOTIFYICONIDENTIFIER
+            {
+                cbSize = (uint)Marshal.SizeOf<HostNativeMethods.NOTIFYICONIDENTIFIER>(),
+                hWnd = _hwnd,
+                uID = TrayIconId,
+            };
+
+            if (HostNativeMethods.Shell_NotifyIconGetRect(ref id, out var rect) == 0
+                && rect.Width > 0 && rect.Height > 0)
+            {
+                return (rect.Left + (rect.Width / 2), rect.Top);
+            }
+        }
+
+        return _lastTrayMenuPoint;
     }
 
     public void Dispatch(Action action)
@@ -429,6 +452,7 @@ public sealed unsafe class TrayIconService : IDisposable
             HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_STRING, CmdExit, "Exit");
 
             HostNativeMethods.GetCursorPos(out var pt);
+            _lastTrayMenuPoint = (pt.X, pt.Y);
             HostNativeMethods.SetForegroundWindow(_hwnd);
 
             uint selected = HostNativeMethods.TrackPopupMenuEx(
@@ -441,7 +465,7 @@ public sealed unsafe class TrayIconService : IDisposable
 
             HostNativeMethods.PostMessageW(_hwnd, 0, 0, 0);
 
-            HandleMenuCommand(selected, quickPreviewOn, alwaysOnTopOn, closeOnFocusLostOn, autoPlayMediaOn, autoResizeOn, startupOn, notifMode);
+            HandleMenuCommand(selected, quickPreviewOn, alwaysOnTopOn, closeOnFocusLostOn, autoPlayMediaOn, autoResizeOn, startupOn, notifMode, pt);
         }
         finally
         {
@@ -457,9 +481,11 @@ public sealed unsafe class TrayIconService : IDisposable
         bool autoPlayMediaOn,
         bool autoResizeOn,
         bool startupOn,
-        UpdateNotificationMode notifMode)
+        UpdateNotificationMode notifMode,
+        HostNativeMethods.POINT menuAnchorPt)
     {
         if (_keepAwake is null || _startup is null || _settings is null || _supervisor is null) return;
+        var trayAnchor = GetTrayAnchorPoint() ?? (menuAnchorPt.X, menuAnchorPt.Y);
 
         switch (cmd)
         {
@@ -512,16 +538,16 @@ public sealed unsafe class TrayIconService : IDisposable
                 _startup.SetEnabled(!startupOn);
                 break;
             case CmdUpdateAvailableBanner:
-                _updates?.OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: false);
+                _updates?.OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: false, anchorX: trayAnchor.X, anchorY: trayAnchor.Y);
                 break;
             case CmdCheckForUpdatesNow:
                 if (_updates?.PendingUpdate is not null)
                 {
-                    _updates.OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: false);
+                    _updates.OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: false, anchorX: trayAnchor.X, anchorY: trayAnchor.Y);
                 }
                 else
                 {
-                    _updates?.CheckForUpdatesManual();
+                    _updates?.CheckForUpdatesManual(anchorX: trayAnchor.X, anchorY: trayAnchor.Y);
                 }
                 break;
             case CmdUpdateAutoOff:
@@ -544,7 +570,7 @@ public sealed unsafe class TrayIconService : IDisposable
                 break;
             case CmdUpdateCustomInterval:
             case CmdOpenUpdateSettings:
-                _updates?.OpenUpdateWindow(focusSettings: true, triggerCheckIfIdle: false);
+                _updates?.OpenUpdateWindow(focusSettings: true, triggerCheckIfIdle: false, anchorX: trayAnchor.X, anchorY: trayAnchor.Y);
                 break;
             case CmdToggleSilentUpdateNotif:
                 _updates?.SetNotificationMode(notifMode == UpdateNotificationMode.Silent

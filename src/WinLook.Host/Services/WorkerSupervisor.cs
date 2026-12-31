@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using WinLook.Host.Interop;
 using WinLook.Interop;
 using WinLook.Ipc;
 using WinLook.Logging;
@@ -254,6 +255,7 @@ public sealed class WorkerSupervisor : IDisposable
         bool sendNow = false;
         bool startUiOnly = false;
         bool resumeKernelOnly = false;
+        int workerPid = 0;
 
         lock (_gate)
         {
@@ -263,6 +265,8 @@ public sealed class WorkerSupervisor : IDisposable
             {
                 _updateWindowOpen = true;
             }
+
+            workerPid = _workerPid;
 
             if (_workerProcess is { HasExited: false })
             {
@@ -286,6 +290,11 @@ public sealed class WorkerSupervisor : IDisposable
                 _pendingUiCommands.Enqueue(message);
                 startUiOnly = true;
             }
+        }
+
+        if (marksWindowOpen)
+        {
+            HostNativeMethods.AllowSetForegroundWindow(workerPid > 0 ? (uint)workerPid : HostNativeMethods.ASFW_ANY);
         }
 
         if (resumeKernelOnly)
@@ -442,9 +451,11 @@ public sealed class WorkerSupervisor : IDisposable
         {
             case WorkerEventType.Ready:
                 List<HostToWorkerMessage>? queued = null;
+                int readyWorkerPid = 0;
                 lock (_gate)
                 {
                     _consecutiveCrashes = 0;
+                    readyWorkerPid = _workerPid;
                     if (_desiredEnabled && !_isSuspended && !_isUiOnlyWorker)
                     {
                         SetStatusLocked(WorkerStatus.Running);
@@ -459,6 +470,11 @@ public sealed class WorkerSupervisor : IDisposable
 
                 if (queued is not null)
                 {
+                    if (queued.Any(c => c.Type == HostCommandType.OpenUpdateWindow))
+                    {
+                        HostNativeMethods.AllowSetForegroundWindow(readyWorkerPid > 0 ? (uint)readyWorkerPid : HostNativeMethods.ASFW_ANY);
+                    }
+
                     _ = Task.Run(async () =>
                     {
                         foreach (var cmd in queued)
@@ -677,6 +693,10 @@ public sealed class WorkerSupervisor : IDisposable
         catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
         {
             // Worker disconnected or shutting down.
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log("WorkerSupervisor.SendHostCommand", ex);
         }
         finally
         {
