@@ -90,6 +90,17 @@ internal static class Program
                 updateService.OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: false);
             }
         };
+        supervisor.OpenUpdateWindowFromWorkerRequested += (_, _) =>
+        {
+            if (updateService.PendingUpdate is not null)
+            {
+                updateService.OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: false);
+            }
+            else
+            {
+                updateService.CheckForUpdatesManual();
+            }
+        };
 
         trayIcon.Attach(keepAwake, startup, settings, supervisor, updateService, RequestExit);
         supervisor.Start();

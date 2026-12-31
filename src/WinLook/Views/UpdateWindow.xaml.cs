@@ -45,7 +45,9 @@ public sealed partial class UpdateWindow : Window
     private string? _renderedReleaseNotesTag;
     private bool _suppressSettingsEvents;
     private bool _isEnergySaverActive;
+    private bool _isVisible;
     private bool _isClosing;
+    private bool _allowRealClose;
     private bool _hasPositioned;
     private bool _isCompactLayout;
 
@@ -72,7 +74,14 @@ public sealed partial class UpdateWindow : Window
 
         _uiSettings.ColorValuesChanged += OnUiSettingsChanged;
         _uiSettings.AdvancedEffectsEnabledChanged += OnUiSettingsChanged;
+        _appWindow.Closing += OnAppWindowClosing;
         Closed += OnWindowClosed;
+    }
+
+    public void ForceDestroy()
+    {
+        _allowRealClose = true;
+        try { Close(); } catch { }
     }
 
     public void ApplyPayload(UpdateWindowPayload payload, bool bringToFront = false)
@@ -83,6 +92,10 @@ public sealed partial class UpdateWindow : Window
         if (payload.FocusSettings)
         {
             SettingsExpander.IsExpanded = true;
+        }
+        else if (bringToFront && payload.Release is not null)
+        {
+            SettingsExpander.IsExpanded = false;
         }
 
         UpdateVisualState(payload);
@@ -97,7 +110,13 @@ public sealed partial class UpdateWindow : Window
 
         if (bringToFront)
         {
+            _isVisible = true;
             ApplySystemVisualSettings();
+            if (_presenter.State == OverlappedPresenterState.Minimized)
+            {
+                _presenter.Restore();
+            }
+            _appWindow.MoveInZOrderAtTop();
             _appWindow.Show(true);
             Activate();
             ForceActivateWindow(_hwnd);
@@ -494,6 +513,15 @@ public sealed partial class UpdateWindow : Window
         }
     }
 
+    private void DismissWindow()
+    {
+        if (_isClosing || !_isVisible) return;
+        _isVisible = false;
+        SystemBackdrop = null;
+        _appWindow.Hide();
+        WindowDismissed?.Invoke(this, EventArgs.Empty);
+    }
+
     private void SecondaryButton_Click(object sender, RoutedEventArgs e)
     {
         if (_currentPayload?.State == UpdateCheckState.Downloading)
@@ -502,7 +530,7 @@ public sealed partial class UpdateWindow : Window
             return;
         }
 
-        Close();
+        DismissWindow();
     }
 
     private void SkipVersionButton_Click(object sender, RoutedEventArgs e)
@@ -511,7 +539,7 @@ public sealed partial class UpdateWindow : Window
         {
             SkipVersionRequested?.Invoke(this, release.LatestVersion);
         }
-        Close();
+        DismissWindow();
     }
 
     private void ViewOnGitHubButton_Click(object sender, RoutedEventArgs e)
@@ -731,7 +759,7 @@ public sealed partial class UpdateWindow : Window
             ? Color.FromArgb(255, 32, 32, 32)
             : Color.FromArgb(255, 243, 243, 243));
 
-        bool useMicaAlt = ReadWindowsTransparencyEnabled() && MicaController.IsSupported();
+        bool useMicaAlt = _isVisible && ReadWindowsTransparencyEnabled() && MicaController.IsSupported();
         if (useMicaAlt)
         {
             if (SystemBackdrop is not MicaBackdrop mica || mica.Kind != MicaKind.BaseAlt)
@@ -781,11 +809,22 @@ public sealed partial class UpdateWindow : Window
         return regTransparency && _uiSettings.AdvancedEffectsEnabled;
     }
 
+    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (_allowRealClose) return;
+        // Hide instead of destroying so closing UpdateWindow never shuts down the WinUI 3
+        // Application message loop when PreviewWindow has not been opened yet.
+        args.Cancel = true;
+        DismissWindow();
+    }
+
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
         if (_isClosing) return;
         _isClosing = true;
+        _isVisible = false;
 
+        _appWindow.Closing -= OnAppWindowClosing;
         _uiSettings.ColorValuesChanged -= OnUiSettingsChanged;
         _uiSettings.AdvancedEffectsEnabledChanged -= OnUiSettingsChanged;
         WindowDismissed?.Invoke(this, EventArgs.Empty);

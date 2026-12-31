@@ -20,6 +20,7 @@ public partial class App : Application
     private PreviewCoordinator? _coordinator;
     private UpdateNotificationService? _updateNotifications;
     private UpdateWindow? _updateWindow;
+    private AboutWindow? _aboutWindow;
     private HostIpcClient? _ipcClient;
     private bool _exiting;
 
@@ -97,6 +98,7 @@ public partial class App : Application
             {
                 _coordinator?.NotifySystemAppearanceChanged();
                 _updateWindow?.RefreshSystemAppearance();
+                _aboutWindow?.RefreshSystemAppearance();
             });
 
         _ipcClient.EnergySaverChanged += (_, hostActive) =>
@@ -119,6 +121,9 @@ public partial class App : Application
             {
                 _updateWindow?.ApplyPayload(payload, bringToFront: false);
             });
+
+        _ipcClient.OpenAboutWindowReceived += (_, payload) =>
+            _dispatcher.TryEnqueue(() => ShowOrUpdateAboutWindow(payload));
 
         _ipcClient.ShutdownRequested += (_, _) =>
             _dispatcher.TryEnqueue(RequestExit);
@@ -167,10 +172,6 @@ public partial class App : Application
                     _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.UpdateSettingsChanged, UpdateSettings: updSettings));
                 win.WindowDismissed += (_, _) =>
                 {
-                    if (_updateWindow == win)
-                    {
-                        _updateWindow = null;
-                    }
                     _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.UpdateWindowClosed));
                     ResourceOptimizer.SetEfficiencyMode(true);
                     ResourceOptimizer.TrimMemoryToIdleBaseline();
@@ -183,8 +184,40 @@ public partial class App : Application
         catch (Exception ex)
         {
             CrashLogger.Log("Preview.ShowOrUpdateUpdateWindow", ex);
-            try { _updateWindow?.Close(); } catch { }
+            try { _updateWindow?.ForceDestroy(); } catch { }
             _updateWindow = null;
+        }
+    }
+
+    private void ShowOrUpdateAboutWindow(AboutWindowPayload payload)
+    {
+        if (_exiting) return;
+
+        try
+        {
+            ResourceOptimizer.SetEfficiencyMode(false);
+
+            if (_aboutWindow is null)
+            {
+                var win = new AboutWindow(_energySaverMonitor?.IsEnergySaverActive ?? false);
+                win.OpenUpdatesRequested += (_, _) =>
+                    _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestOpenUpdateWindow));
+                win.WindowDismissed += (_, _) =>
+                {
+                    _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.AboutWindowClosed));
+                    ResourceOptimizer.SetEfficiencyMode(true);
+                    ResourceOptimizer.TrimMemoryToIdleBaseline();
+                };
+                _aboutWindow = win;
+            }
+
+            _aboutWindow.ShowPayload(payload);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log("Preview.ShowOrUpdateAboutWindow", ex);
+            try { _aboutWindow?.ForceDestroy(); } catch { }
+            _aboutWindow = null;
         }
     }
 
@@ -205,6 +238,7 @@ public partial class App : Application
         ResourceOptimizer.SetEnergySaverMode(isActive);
         _coordinator?.SetEnergySaverActive(isActive);
         _updateWindow?.SetEnergySaverActive(isActive);
+        _aboutWindow?.SetEnergySaverActive(isActive);
     }
 
     private void RequestExit()
@@ -221,8 +255,10 @@ public partial class App : Application
             // Ignore on exit.
         }
 
-        try { _updateWindow?.Close(); } catch { }
+        try { _updateWindow?.ForceDestroy(); } catch { }
         _updateWindow = null;
+        try { _aboutWindow?.ForceDestroy(); } catch { }
+        _aboutWindow = null;
         _updateNotifications?.Dispose();
         _energySaverMonitor?.Dispose();
         _ipcClient?.Dispose();

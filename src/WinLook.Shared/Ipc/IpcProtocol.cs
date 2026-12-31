@@ -26,6 +26,7 @@ public enum HostCommandType
     ShowUpdateToast = 7,
     OpenUpdateWindow = 8,
     UpdateStateChanged = 9,
+    OpenAboutWindow = 10,
 }
 
 public enum WorkerEventType
@@ -41,6 +42,8 @@ public enum WorkerEventType
     UpdateSettingsChanged = 9,
     UpdateWindowClosed = 10,
     ToastActionInvoked = 11,
+    AboutWindowClosed = 12,
+    RequestOpenUpdateWindow = 13,
 }
 
 public sealed record QuickLookSettings(
@@ -49,12 +52,20 @@ public sealed record QuickLookSettings(
     bool AutoPlayMedia,
     bool AutoResizeToContent);
 
+public sealed record AboutWindowPayload(
+    string AppVersion,
+    string Architecture,
+    bool IsPortableMode,
+    int? AnchorX = null,
+    int? AnchorY = null);
+
 public sealed record HostToWorkerMessage(
     HostCommandType Type,
     QuickLookSettings? Settings = null,
     bool? BoolValue = null,
     UpdateWindowPayload? UpdatePayload = null,
-    UpdateNotificationMode? NotificationMode = null);
+    UpdateNotificationMode? NotificationMode = null,
+    AboutWindowPayload? AboutPayload = null);
 
 public sealed record WorkerToHostMessage(
     WorkerEventType Type,
@@ -70,6 +81,7 @@ public sealed record WorkerToHostMessage(
 [JsonSerializable(typeof(UpdateReleaseInfo))]
 [JsonSerializable(typeof(UpdateProgressInfo))]
 [JsonSerializable(typeof(UpdateWindowPayload))]
+[JsonSerializable(typeof(AboutWindowPayload))]
 internal sealed partial class IpcJsonContext : JsonSerializerContext
 {
 }
@@ -113,7 +125,9 @@ public static class IpcProtocol
         byte[] buffer = new byte[utf8Json.Length + 1];
         Buffer.BlockCopy(utf8Json, 0, buffer, 0, utf8Json.Length);
         buffer[^1] = (byte)'\n';
+        // Do NOT call pipe.FlushAsync() on Windows named pipes: PipeStream.FlushAsync invokes
+        // FlushFileBuffers, which blocks until the remote peer drains all written bytes and
+        // deadlocks bidirectional handshakes when both ends write before entering their read loop.
         await pipe.WriteAsync(buffer, ct).ConfigureAwait(false);
-        await pipe.FlushAsync(ct).ConfigureAwait(false);
     }
 }

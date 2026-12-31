@@ -25,6 +25,7 @@ public sealed class HostIpcClient : IDisposable
     public event EventHandler<(UpdateWindowPayload Payload, UpdateNotificationMode Mode)>? ShowUpdateToastReceived;
     public event EventHandler<UpdateWindowPayload>? OpenUpdateWindowReceived;
     public event EventHandler<UpdateWindowPayload>? UpdateStateChangedReceived;
+    public event EventHandler<AboutWindowPayload>? OpenAboutWindowReceived;
 
     public void Start()
     {
@@ -100,6 +101,9 @@ public sealed class HostIpcClient : IDisposable
                         break;
                     case HostCommandType.UpdateStateChanged when msg.UpdatePayload is not null:
                         UpdateStateChangedReceived?.Invoke(this, msg.UpdatePayload);
+                        break;
+                    case HostCommandType.OpenAboutWindow when msg.AboutPayload is not null:
+                        OpenAboutWindowReceived?.Invoke(this, msg.AboutPayload);
                         break;
                     case HostCommandType.Shutdown:
                         ShutdownRequested?.Invoke(this, EventArgs.Empty);

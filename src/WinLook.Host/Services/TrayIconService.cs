@@ -48,6 +48,7 @@ public sealed unsafe class TrayIconService : IDisposable
     private const uint CmdToggleSilentUpdateNotif = 1320;
     private const uint CmdOpenUpdateSettings = 1321;
 
+    private const uint CmdAbout = 1900;
     private const uint CmdExit = 1999;
 
     private readonly ConcurrentQueue<Action> _dispatchQueue = new();
@@ -449,6 +450,7 @@ public sealed unsafe class TrayIconService : IDisposable
             HostNativeMethods.AppendMenuW(hMenu, startupFlags, CmdToggleStartup, "Run on Startup");
 
             HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_SEPARATOR, 0, null);
+            HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_STRING, CmdAbout, "About WinLook...");
             HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_STRING, CmdExit, "Exit");
 
             HostNativeMethods.GetCursorPos(out var pt);
@@ -576,6 +578,14 @@ public sealed unsafe class TrayIconService : IDisposable
                 _updates?.SetNotificationMode(notifMode == UpdateNotificationMode.Silent
                     ? UpdateNotificationMode.WithSound
                     : UpdateNotificationMode.Silent);
+                break;
+            case CmdAbout:
+                _supervisor.SendOpenAboutWindow(new AboutWindowPayload(
+                    AppVersion: _updates?.CurrentVersion ?? "1.1.0",
+                    Architecture: RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant(),
+                    IsPortableMode: UpdateInstaller.IsPortableInstallation(),
+                    AnchorX: trayAnchor.X,
+                    AnchorY: trayAnchor.Y));
                 break;
             case CmdExit:
                 _onExitRequested?.Invoke();

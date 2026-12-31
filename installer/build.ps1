@@ -144,7 +144,7 @@ finally {
 }
 
 # dotnet publish for unpackaged WinUI 3 apps omits compiled XAML (.xbf) and PRI resources.
-# Copy them from the matching build output directory so PreviewWindow & UpdateWindow load cleanly.
+# Copy them from the matching build output directory so PreviewWindow, UpdateWindow & AboutWindow load cleanly.
 $binDir = Join-Path $root "src\WinLook\bin\x64\Release\net11.0-windows10.0.26100.0\win-x64"
 Get-ChildItem $binDir -Recurse -File -Include *.xbf, *.pri | ForEach-Object {
     $rel = $_.FullName.Substring($binDir.Length).TrimStart('\', '/')
@@ -176,7 +176,7 @@ foreach ($pattern in $prunePatterns) {
     Get-ChildItem -Path $pubDir -Filter $pattern -File -ErrorAction SilentlyContinue | Remove-Item -Force
 }
 
-foreach ($required in @("WinLook.exe", "WinLook.Preview.exe", "App.xbf", "WinLook.Preview.pri", "Views\PreviewWindow.xbf", "Views\UpdateWindow.xbf")) {
+foreach ($required in @("WinLook.exe", "WinLook.Preview.exe", "App.xbf", "WinLook.Preview.pri", "Views\PreviewWindow.xbf", "Views\UpdateWindow.xbf", "Views\AboutWindow.xbf")) {
     $p = Join-Path $pubDir $required
     if (-not (Test-Path $p)) { throw "Missing required artifact in publish output: $required" }
 }
