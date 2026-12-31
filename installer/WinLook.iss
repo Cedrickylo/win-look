@@ -112,8 +112,8 @@ Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait pos
 Filename: "{app}\{#AppExe}"; Flags: nowait skipifnotsilent; Check: IsAutoUpdate
 
 [UninstallRun]
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM {#WorkerExe}"; Flags: runhidden skipifdoesntexist; RunOnceId: "KillWinLookWorker"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM {#AppExe}"; Flags: runhidden skipifdoesntexist; RunOnceId: "KillWinLook"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#WorkerExe}"; Flags: runhidden skipifdoesntexist; RunOnceId: "KillWinLookWorker"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#AppExe}"; Flags: runhidden skipifdoesntexist; RunOnceId: "KillWinLook"
 
 [Code]
 function IsAutoUpdate(): Boolean;
@@ -261,11 +261,13 @@ var
 begin
   { Try a graceful close first so WinLook removes its tray icon and releases hooks cleanly }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(250);
-  { Force-terminate worker and host processes if still alive }
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#WorkerExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(250);
+  Sleep(400);
+  { Force-terminate worker and host processes if still alive.
+    IMPORTANT: Never pass /T for WinLook.exe — during in-app auto-updates, this installer
+    is a child process of WinLook.exe, so /T would terminate the installer itself! }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#WorkerExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

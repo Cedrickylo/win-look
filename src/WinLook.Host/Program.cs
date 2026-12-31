@@ -39,12 +39,14 @@ internal static class Program
         using var supervisor = new WorkerSupervisor(settings, trayIcon.Dispatch);
         supervisor.NotifyEnergySaverChanged(energySaver.IsEnergySaverActive);
 
-        bool exiting = false;
+        int exiting = 0;
         void RequestExit()
         {
-            if (exiting) return;
-            exiting = true;
-            HostNativeMethods.PostQuitMessage(0);
+            if (Interlocked.Exchange(ref exiting, 1) != 0) return;
+            // Always post WM_QUIT on the Win32 message-loop thread; calling PostQuitMessage
+            // from a ThreadPool thread (e.g., during auto-update) posts to the wrong queue
+            // and leaves WinLook.exe alive while the installer tries to replace it.
+            trayIcon.Dispatch(() => HostNativeMethods.PostQuitMessage(0));
         }
 
         var updateInstaller = new UpdateInstaller();

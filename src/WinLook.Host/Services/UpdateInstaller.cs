@@ -268,10 +268,16 @@ public sealed class UpdateInstaller
     {
         string installDir = NormalizeDirectoryPath(AppContext.BaseDirectory);
         bool writable = IsDirectoryWritable(installDir);
+        string logPath = Path.Combine(UpdatesDirectory, "install.log");
+
+        bool isProgramFilesInstall = installDir.StartsWith(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            StringComparison.OrdinalIgnoreCase);
+        string scopeFlag = isProgramFilesInstall && !writable ? "/ALLUSERS" : "/CURRENTUSER";
 
         string arguments = writable
-            ? $"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /SP- /AUTOUPDATE=1 /DIR=\"{installDir}\""
-            : $"/SILENT /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /SP- /AUTOUPDATE=1 /DIR=\"{installDir}\"";
+            ? $"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /SP- {scopeFlag} /AUTOUPDATE=1 /DIR=\"{installDir}\" /LOG=\"{logPath}\""
+            : $"/SILENT /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /SP- {scopeFlag} /AUTOUPDATE=1 /DIR=\"{installDir}\" /LOG=\"{logPath}\"";
 
         var psi = new ProcessStartInfo
         {
