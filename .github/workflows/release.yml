@@ -226,7 +226,7 @@ jobs:
             throw "Expected online installer not found: $onlineInstallerPath"
           }
 
-          $offlineInstallerPath = "dist\WinLook-Setup-$version-x64-Offline.exe"
+          $offlineInstallerPath = "dist\WinLook-Setup-Offline-$version-x64.exe"
           if (-not (Test-Path $offlineInstallerPath)) {
             throw "Expected offline installer not found: $offlineInstallerPath"
           }
@@ -284,7 +284,7 @@ jobs:
             "",
             "### Downloads",
             "- **Windows Online Installer (${bt}WinLook-Setup-$version-x64.exe${bt})** - Compact per-user Windows 11 dark-mode installer (automatically installs missing .NET 11 / Windows App Runtime prerequisites via ${bt}winget${bt}).",
-            "- **Windows Offline Installer (${bt}WinLook-Setup-$version-x64-Offline.exe${bt})** - Standalone installer with Microsoft .NET 11 Runtime and Windows App Runtime bundled for offline installation.",
+            "- **Windows Offline Installer (${bt}WinLook-Setup-Offline-$version-x64.exe${bt})** - Standalone installer with Microsoft .NET 11 Runtime and Windows App Runtime bundled for offline installation.",
             "- **Portable Archive (${bt}WinLook-$version-win-x64-portable.zip${bt})** - Extract anywhere and run ${bt}WinLook.exe${bt}.",
             "",
             "### SHA-256 Checksums",
@@ -311,7 +311,7 @@ jobs:
 
           $files = @(
             "dist\WinLook-Setup-$version-x64.exe",
-            "dist\WinLook-Setup-$version-x64-Offline.exe",
+            "dist\WinLook-Setup-Offline-$version-x64.exe",
             "dist\WinLook-$version-win-x64-portable.zip",
             "dist\SHA256SUMS.txt"
           )

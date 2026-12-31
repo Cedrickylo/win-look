@@ -792,7 +792,8 @@ public sealed class UpdateService : IDisposable
                 return;
             }
 
-            if (!IsNewerVersion(cached.LatestVersion, _currentVersion))
+            if (!IsNewerVersion(cached.LatestVersion, _currentVersion)
+                || (!cached.IsPortableMode && cached.AssetName.Contains("offline", StringComparison.OrdinalIgnoreCase)))
             {
                 ClearCachedPendingUpdate();
                 return;
@@ -925,7 +926,7 @@ public sealed class UpdateService : IDisposable
         }
         else
         {
-            // In-app updates run while online, so prefer the compact online installer over the large offline bundle.
+            // In-app updates only ever use the compact online installer (prerequisites are already installed).
             target = assets.FirstOrDefault(a =>
                 !string.IsNullOrEmpty(a.Name)
                 && a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
@@ -936,11 +937,7 @@ public sealed class UpdateService : IDisposable
                     !string.IsNullOrEmpty(a.Name)
                     && a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
                     && a.Name.Contains(archToken, StringComparison.OrdinalIgnoreCase)
-                    && !a.Name.Contains("offline", StringComparison.OrdinalIgnoreCase))
-                ?? assets.FirstOrDefault(a =>
-                    !string.IsNullOrEmpty(a.Name)
-                    && a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-                    && a.Name.Contains(archToken, StringComparison.OrdinalIgnoreCase));
+                    && !a.Name.Contains("offline", StringComparison.OrdinalIgnoreCase));
         }
 
         return (target, checksums);

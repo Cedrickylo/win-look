@@ -10,7 +10,7 @@
   #ifndef PrereqDir
     #define PrereqDir "prereqs\x64"
   #endif
-  #define InstallerFilename "WinLook-Setup-" + AppVersion + "-x64-Offline"
+  #define InstallerFilename "WinLook-Setup-Offline-" + AppVersion + "-x64"
 #else
   #define InstallerFilename "WinLook-Setup-" + AppVersion + "-x64"
 #endif
