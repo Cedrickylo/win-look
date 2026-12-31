@@ -49,8 +49,7 @@
         <!-- Main Content Area -->
         <Grid
             Grid.Row="1"
-            Padding="20,8,20,16"
-            RowSpacing="12">
+            Padding="20,6,20,14">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
@@ -123,6 +122,8 @@
             <InfoBar
                 x:Name="StatusInfoBar"
                 Grid.Row="1"
+                Margin="0,12,0,0"
+                Visibility="Collapsed"
                 IsOpen="False"
                 IsClosable="False"
                 Severity="Informational" />
@@ -131,6 +132,7 @@
             <Border
                 x:Name="ProgressCard"
                 Grid.Row="2"
+                Margin="0,12,0,0"
                 Visibility="Collapsed"
                 CornerRadius="8"
                 Padding="14,12"
@@ -172,6 +174,8 @@
             <Border
                 x:Name="ReleaseNotesCard"
                 Grid.Row="3"
+                Margin="0,12,0,0"
+                MinHeight="110"
                 CornerRadius="8"
                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
@@ -222,9 +226,12 @@
             <Expander
                 x:Name="SettingsExpander"
                 Grid.Row="4"
+                Margin="0,12,0,0"
                 HorizontalAlignment="Stretch"
                 HorizontalContentAlignment="Stretch"
-                IsExpanded="False">
+                IsExpanded="False"
+                Expanding="SettingsExpander_Expanding"
+                Collapsed="SettingsExpander_Collapsed">
                 <Expander.Header>
                     <Grid Padding="0,2">
                         <Grid.ColumnDefinitions>
@@ -332,8 +339,8 @@
                             Grid.Column="1"
                             Width="242"
                             SelectionChanged="NotificationModeCombo_SelectionChanged">
-                            <ComboBoxItem Tag="1" Content="Silent notification (Recommended)" />
-                            <ComboBoxItem Tag="2" Content="Notification with sound" />
+                            <ComboBoxItem Tag="1" Content="Silent (Recommended)" />
+                            <ComboBoxItem Tag="2" Content="With sound" />
                             <ComboBoxItem Tag="0" Content="Off (Tray menu only)" />
                         </ComboBox>
                     </Grid>

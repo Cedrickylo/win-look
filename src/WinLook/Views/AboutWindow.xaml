@@ -49,8 +49,8 @@
         <!-- Main Content -->
         <StackPanel
             Grid.Row="1"
-            Padding="20,8,20,16"
-            Spacing="14">
+            Padding="20,6,20,12"
+            Spacing="12">
 
             <!-- App Identity Header -->
             <Grid ColumnSpacing="14">
@@ -70,8 +70,8 @@
                     VerticalAlignment="Center">
                     <Image
                         x:Name="AppHeroIcon"
-                        Width="34"
-                        Height="34"
+                        Width="32"
+                        Height="32"
                         HorizontalAlignment="Center"
                         VerticalAlignment="Center" />
                 </Border>
@@ -128,9 +128,9 @@
                 BorderThickness="1"
                 Padding="14,12">
                 <StackPanel Spacing="9">
-                    <Grid>
+                    <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="110" />
+                            <ColumnDefinition Width="92" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
                         <TextBlock
@@ -145,15 +145,16 @@
                             Text="1.1.0 (x64)"
                             FontFamily="Segoe UI Variable"
                             FontSize="12.5"
+                            TextWrapping="Wrap"
                             IsTextSelectionEnabled="True"
                             Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                     </Grid>
 
                     <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" Opacity="0.6" />
 
-                    <Grid>
+                    <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="110" />
+                            <ColumnDefinition Width="92" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
                         <TextBlock
@@ -163,17 +164,19 @@
                             FontSize="12.5"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock
+                            Grid.Column="1"
                             Text=".NET 11 · Windows App SDK (WinUI 3)"
                             FontFamily="Segoe UI Variable"
                             FontSize="12.5"
+                            TextWrapping="Wrap"
                             Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                     </Grid>
 
                     <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" Opacity="0.6" />
 
-                    <Grid>
+                    <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="110" />
+                            <ColumnDefinition Width="92" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
                         <TextBlock
@@ -183,6 +186,7 @@
                             FontSize="12.5"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock
+                            Grid.Column="1"
                             Text="Split Win32 Tray Host + Isolated WinUI 3 Preview Worker (EcoQoS)"
                             FontFamily="Segoe UI Variable"
                             FontSize="12.5"
@@ -192,9 +196,9 @@
 
                     <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" Opacity="0.6" />
 
-                    <Grid>
+                    <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="110" />
+                            <ColumnDefinition Width="92" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
                         <TextBlock
@@ -204,9 +208,11 @@
                             FontSize="12.5"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock
+                            Grid.Column="1"
                             Text="MIT License · Copyright © 2026 Cedrickylo"
                             FontFamily="Segoe UI Variable"
                             FontSize="12.5"
+                            TextWrapping="Wrap"
                             Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                     </Grid>
                 </StackPanel>

@@ -24,8 +24,8 @@ namespace WinLook.Views;
 /// </summary>
 public sealed partial class AboutWindow : Window
 {
-    private const int DefaultDipWidth = 468;
-    private const int DefaultDipHeight = 424;
+    private const int DefaultDipWidth = 480;
+    private const int DefaultDipHeight = 436;
     private const int TrayAnchorMarginDip = 12;
 
     private const string GitHubRepoUrl = "https://github.com/Cedrickylo/win-look";

@@ -28,10 +28,12 @@ namespace WinLook.Views;
 public sealed partial class UpdateWindow : Window
 {
     private const int DefaultDipWidth = 540;
-    private const int DefaultDipHeight = 620;
-    private const int CompactSettingsDipHeight = 450;
-    private const int MinDipWidth = 460;
-    private const int MinDipHeight = 400;
+    private const int DefaultDipHeight = 600;
+    private const int ExpandedWithNotesDipHeight = 696;
+    private const int CompactSettingsDipHeight = 468;
+    private const int CompactCollapsedDipHeight = 250;
+    private const int MinDipWidth = 480;
+    private const int MinDipHeight = 380;
     private const int TrayAnchorMarginDip = 12;
     private const string DefaultReleasesUrl = "https://github.com/Cedrickylo/win-look/releases";
 
@@ -49,7 +51,7 @@ public sealed partial class UpdateWindow : Window
     private bool _isClosing;
     private bool _allowRealClose;
     private bool _hasPositioned;
-    private bool _isCompactLayout;
+    private int _lastDesiredDipHeight;
 
     public event EventHandler? CheckRequested;
     public event EventHandler? StartDownloadRequested;
@@ -100,12 +102,16 @@ public sealed partial class UpdateWindow : Window
 
         UpdateVisualState(payload);
 
-        bool compactLayout = payload.Release is null;
-        if (bringToFront || !_hasPositioned || _isCompactLayout != compactLayout)
+        int desiredDipHeight = ComputeDesiredDipHeight(
+            payload.Release is not null,
+            SettingsExpander.IsExpanded,
+            StatusInfoBar.IsOpen,
+            ProgressCard.Visibility == Visibility.Visible);
+        if (bringToFront || !_hasPositioned || _lastDesiredDipHeight != desiredDipHeight)
         {
-            _isCompactLayout = compactLayout;
+            _lastDesiredDipHeight = desiredDipHeight;
             _hasPositioned = true;
-            PositionRelativeToTrayAnchor(payload.AnchorX, payload.AnchorY, compactLayout);
+            PositionRelativeToTrayAnchor(payload.AnchorX, payload.AnchorY, desiredDipHeight);
         }
 
         if (bringToFront)
@@ -222,6 +228,7 @@ public sealed partial class UpdateWindow : Window
             StatusInfoBar.Severity = InfoBarSeverity.Warning;
             StatusInfoBar.Title = "No Internet Connection";
             StatusInfoBar.Message = progress?.StatusMessage ?? "WinLook skips background checks when offline so it never errors.";
+            StatusInfoBar.Visibility = Visibility.Visible;
             StatusInfoBar.IsOpen = true;
         }
         else if (state == UpdateCheckState.Error)
@@ -229,6 +236,7 @@ public sealed partial class UpdateWindow : Window
             StatusInfoBar.Severity = InfoBarSeverity.Error;
             StatusInfoBar.Title = "Could Not Complete Update";
             StatusInfoBar.Message = progress?.ErrorDetail ?? progress?.StatusMessage ?? "An unexpected error occurred.";
+            StatusInfoBar.Visibility = Visibility.Visible;
             StatusInfoBar.IsOpen = true;
         }
         else if (state == UpdateCheckState.UpToDate)
@@ -236,11 +244,13 @@ public sealed partial class UpdateWindow : Window
             StatusInfoBar.Severity = InfoBarSeverity.Success;
             StatusInfoBar.Title = "Up to Date";
             StatusInfoBar.Message = progress?.StatusMessage ?? "You have the latest version of WinLook.";
+            StatusInfoBar.Visibility = Visibility.Visible;
             StatusInfoBar.IsOpen = true;
         }
         else
         {
             StatusInfoBar.IsOpen = false;
+            StatusInfoBar.Visibility = Visibility.Collapsed;
         }
 
         // Progress card
@@ -488,6 +498,47 @@ public sealed partial class UpdateWindow : Window
         EmitUpdatedSettings();
     }
 
+    private void SettingsExpander_Expanding(Expander sender, ExpanderExpandingEventArgs args)
+    {
+        AdjustWindowHeightForLayout(isSettingsExpanded: true);
+    }
+
+    private void SettingsExpander_Collapsed(Expander sender, ExpanderCollapsedEventArgs args)
+    {
+        AdjustWindowHeightForLayout(isSettingsExpanded: false);
+    }
+
+    private void AdjustWindowHeightForLayout(bool isSettingsExpanded)
+    {
+        if (!_isVisible || _currentPayload is null) return;
+        int desiredDipHeight = ComputeDesiredDipHeight(
+            _currentPayload.Release is not null,
+            isSettingsExpanded,
+            StatusInfoBar.IsOpen,
+            ProgressCard.Visibility == Visibility.Visible);
+        if (_lastDesiredDipHeight == desiredDipHeight) return;
+
+        _lastDesiredDipHeight = desiredDipHeight;
+        PositionRelativeToTrayAnchor(_currentPayload.AnchorX, _currentPayload.AnchorY, desiredDipHeight);
+    }
+
+    private static int ComputeDesiredDipHeight(
+        bool hasReleaseNotes,
+        bool isSettingsExpanded,
+        bool hasInfoBar,
+        bool hasProgressCard)
+    {
+        if (hasReleaseNotes)
+        {
+            return isSettingsExpanded ? ExpandedWithNotesDipHeight : DefaultDipHeight;
+        }
+
+        int baseHeight = isSettingsExpanded ? CompactSettingsDipHeight : CompactCollapsedDipHeight;
+        if (hasInfoBar) baseHeight += 68;
+        if (hasProgressCard) baseHeight += 78;
+        return baseHeight;
+    }
+
     private void CheckNowButton_Click(object sender, RoutedEventArgs e)
     {
         CheckRequested?.Invoke(this, EventArgs.Empty);
@@ -595,7 +646,7 @@ public sealed partial class UpdateWindow : Window
         }
     }
 
-    private void PositionRelativeToTrayAnchor(int? anchorX, int? anchorY, bool compactHeight)
+    private void PositionRelativeToTrayAnchor(int? anchorX, int? anchorY, int desiredDipHeight)
     {
         nint hMon = anchorX.HasValue && anchorY.HasValue
             ? NativeMethods.MonitorFromPoint(new NativeMethods.POINT { X = anchorX.Value, Y = anchorY.Value }, NativeMethods.MONITOR_DEFAULTTONEAREST)
@@ -603,11 +654,11 @@ public sealed partial class UpdateWindow : Window
 
         double scale = GetEffectiveDpiScale(hMon);
         int width = (int)Math.Round(DefaultDipWidth * scale);
-        int height = (int)Math.Round((compactHeight ? CompactSettingsDipHeight : DefaultDipHeight) * scale);
+        int height = (int)Math.Round(desiredDipHeight * scale);
         int margin = (int)Math.Round(TrayAnchorMarginDip * scale);
 
         _presenter.PreferredMinimumWidth = (int)Math.Round(MinDipWidth * scale);
-        _presenter.PreferredMinimumHeight = (int)Math.Round(MinDipHeight * scale);
+        _presenter.PreferredMinimumHeight = (int)Math.Round(Math.Min(MinDipHeight, desiredDipHeight) * scale);
 
         var mi = new NativeMethods.MONITORINFO { cbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>() };
         if (NativeMethods.GetMonitorInfoW(hMon, ref mi))
