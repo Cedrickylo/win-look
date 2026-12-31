@@ -85,7 +85,8 @@ $allFiles = Get-ChildItem -Path $pubDir -Recurse -File
 $totalMB = [math]::Round(($allFiles | Measure-Object Length -Sum).Sum / 1MB, 2)
 Write-Host "TOTAL publish\x64: $totalMB MB across $($allFiles.Count) files"
 
-$iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+$iscc = $env:ISCC_PATH
+if (-not $iscc -or -not (Test-Path $iscc)) { $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" }
 if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
 if (-not (Test-Path $iscc)) { $iscc = "$env:ProgramFiles\Inno Setup 6\ISCC.exe" }
 if (-not (Test-Path $iscc)) {
