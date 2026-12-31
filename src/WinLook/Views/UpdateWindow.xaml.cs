@@ -363,7 +363,7 @@ public sealed partial class UpdateWindow : Window
     private void ShowPackageBadge(UpdateReleaseInfo release)
     {
         string kind = release.IsPortableMode ? "Portable" : "Installer";
-        string size = release.AssetSizeBytes > 0 ? $"{release.AssetSizeBytes / (1024.0 * 1024.0):0.1} MB · " : string.Empty;
+        string size = release.AssetSizeBytes > 0 ? $"{release.AssetSizeBytes / (1024.0 * 1024.0):0.0} MB · " : string.Empty;
         PackageBadgeText.Text = $"{size}{kind}";
         PackageBadge.Visibility = Visibility.Visible;
     }

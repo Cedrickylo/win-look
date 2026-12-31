@@ -8,15 +8,34 @@ definitions:
         script:
           - git clone --bare git@ssh.bitbucket.org:cedrickylo/win-look.git
           - cd win-look.git
-          - git push --force git@github.com:Cedrickylo/win-look.git refs/heads/main:refs/heads/main
           - |
+            REMOTE="git@github.com:Cedrickylo/win-look.git"
             if [ -n "$BITBUCKET_TAG" ]; then
-              git push --force git@github.com:Cedrickylo/win-look.git "refs/tags/$BITBUCKET_TAG:refs/tags/$BITBUCKET_TAG"
+              # Tag pipelines only push the tag itself so they never race with the
+              # concurrent `branches.main` pipeline on `refs/heads/main`.
+              git push --force "$REMOTE" "refs/tags/$BITBUCKET_TAG:refs/tags/$BITBUCKET_TAG"
             else
-              REMOTE_TAGS="$(git ls-remote --tags --refs git@github.com:Cedrickylo/win-look.git | awk '{print $2}')"
+              LOCAL_MAIN="$(git rev-parse refs/heads/main)"
+              for attempt in 1 2 3; do
+                REMOTE_MAIN="$(git ls-remote "$REMOTE" refs/heads/main | awk '{print $1}')"
+                if [ "$LOCAL_MAIN" = "$REMOTE_MAIN" ]; then
+                  echo "GitHub refs/heads/main is already at $LOCAL_MAIN."
+                  break
+                fi
+                if git push --force "$REMOTE" refs/heads/main:refs/heads/main; then
+                  break
+                fi
+                if [ "$attempt" -eq 3 ]; then
+                  exit 1
+                fi
+                echo "Retrying refs/heads/main push (attempt $attempt failed due to concurrent update)..."
+                sleep 2
+              done
+
+              REMOTE_TAGS="$(git ls-remote --tags --refs "$REMOTE" | awk '{print $2}')"
               for tag in $(git for-each-ref --format='%(refname)' refs/tags); do
                 if ! printf '%s\n' "$REMOTE_TAGS" | grep -Fxq "$tag"; then
-                  git push git@github.com:Cedrickylo/win-look.git "$tag:$tag"
+                  git push "$REMOTE" "$tag:$tag" || true
                 fi
               done
             fi

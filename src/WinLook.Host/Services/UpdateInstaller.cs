@@ -472,6 +472,6 @@ del /F /Q "%~f0" >nul 2>&1
         if (bytes < 1024) return $"{bytes} B";
         double kb = bytes / 1024.0;
         if (kb < 1024) return $"{kb:0.0} KB";
-        return $"{kb / 1024.0:0.1} MB";
+        return $"{kb / 1024.0:0.0} MB";
     }
 }

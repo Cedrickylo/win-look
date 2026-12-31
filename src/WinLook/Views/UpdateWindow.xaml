@@ -394,16 +394,16 @@
             <Button
                 x:Name="SkipVersionButton"
                 Grid.Column="1"
-                Content="Skip This Version"
+                Content="Skip"
                 Visibility="Collapsed"
-                ToolTipService.ToolTip="Mute notifications for this version"
+                ToolTipService.ToolTip="Skip this version and mute notifications for it"
                 Click="SkipVersionButton_Click" />
 
             <Button
                 x:Name="SecondaryButton"
                 Grid.Column="3"
                 Content="Close"
-                MinWidth="84"
+                MinWidth="76"
                 Click="SecondaryButton_Click" />
 
             <Button
