@@ -4,6 +4,15 @@ All notable changes to **WinLook** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-31
+
+### Added
+- **Background GitHub Releases Auto-Updater:** Checks `Cedrickylo/win-look` releases asynchronously in the background via a zero-polling one-shot timer and conditional `ETag` (`304 Not Modified`) caching so the app never hangs or wastes rate limits.
+- **Flexible Update Schedule & Offline Safety:** Choose automatic check presets (**Off**, **Every Day**, **3 Days**, **7 Days**, **14 Days**, **30 Days**) or any **custom day interval (`1–365` days)**, or trigger a manual check anytime from the tray menu. Automatically skips checks cleanly when offline without errors and defers until internet returns.
+- **Silent Native Windows 11 Update Notifications:** Displays a silent-by-default native Windows 11 toast notification via Windows App SDK (`AppNotificationManager`) with one-click **Update Now** and **Release Notes** actions—obeying Focus Assist / Do Not Disturb and configurable between **Silent**, **With Sound**, or **Tray Menu Only**.
+- **Native WinUI 3 Updates & Release Notes Window:** Mica-styled Windows 11 dialog with Dark/Light theme sync, formatted native XAML GitHub release notes (zero WebView2), update settings panel, **Skip This Version**, and a **Download & Update** button with live progress and cancellation.
+- **SHA-256 Verified In-App Auto-Update:** Downloads the matching release package, verifies its SHA-256 digest against `SHA256SUMS.txt`, and automatically upgrades and relaunches WinLook hands-free for both **Per-User Installer** (silent Inno Setup with `/AUTOUPDATE=1`, no UAC) and **Portable ZIP** editions.
+
 ## [1.0.0] - 2026-12-30
 
 ### Added

@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using WinLook.Interop;
 using WinLook.Ipc;
 using WinLook.Logging;
+using WinLook.Models;
 using WinLook.Services;
 
 namespace WinLook.Host.Services;
@@ -36,6 +37,10 @@ public sealed class WorkerSupervisor : IDisposable
 
     private bool _desiredEnabled;
     private bool _isSuspended;
+    private bool _isUiOnlyWorker;
+    private bool _resumedForUpdateUi;
+    private bool _updateWindowOpen;
+    private readonly Queue<HostToWorkerMessage> _pendingUiCommands = new();
     private bool _isEnergySaverActive;
     private bool _shuttingDown;
     private bool _disposed;
@@ -59,6 +64,12 @@ public sealed class WorkerSupervisor : IDisposable
     }
 
     public event EventHandler<WorkerStatus>? StatusChanged;
+    public event EventHandler? UpdateCheckRequested;
+    public event EventHandler? StartDownloadRequested;
+    public event EventHandler? CancelDownloadRequested;
+    public event EventHandler<string>? SkipVersionRequested;
+    public event EventHandler<UpdateSettings>? UpdateSettingsChanged;
+    public event EventHandler<string>? ToastActionInvoked;
 
     public WorkerSupervisor(SettingsService settings, Action<Action> dispatchToUi)
     {
@@ -108,10 +119,18 @@ public sealed class WorkerSupervisor : IDisposable
                 {
                     shouldResume = true;
                 }
+                else if ((_isUiOnlyWorker || _resumedForUpdateUi) && _workerProcess is { HasExited: false })
+                {
+                    _isUiOnlyWorker = false;
+                    _resumedForUpdateUi = false;
+                    shouldResume = true;
+                }
                 else
                 {
                     _crashTimestamps.Clear();
                     _consecutiveCrashes = 0;
+                    _isUiOnlyWorker = false;
+                    _resumedForUpdateUi = false;
                     startFresh = true;
                 }
             }
@@ -119,7 +138,15 @@ public sealed class WorkerSupervisor : IDisposable
             {
                 if (_workerProcess is { HasExited: false } && !_isSuspended)
                 {
-                    shouldSuspend = true;
+                    if (_updateWindowOpen)
+                    {
+                        _resumedForUpdateUi = true;
+                        SetStatusLocked(WorkerStatus.Stopped);
+                    }
+                    else
+                    {
+                        shouldSuspend = true;
+                    }
                 }
                 else
                 {
@@ -185,7 +212,100 @@ public sealed class WorkerSupervisor : IDisposable
         _ = SendHostCommandAsync(new HostToWorkerMessage(HostCommandType.EnergySaverChanged, BoolValue: isActive));
     }
 
-    private void StartWorkerAndPipe()
+    public void SendShowUpdateToast(UpdateReleaseInfo release, UpdateNotificationMode mode)
+    {
+        var payload = new UpdateWindowPayload(
+            State: UpdateCheckState.UpdateAvailable,
+            Release: release,
+            Settings: _settings.GetUpdateSettings());
+        DispatchUpdateUiCommand(new HostToWorkerMessage(
+            HostCommandType.ShowUpdateToast,
+            UpdatePayload: payload,
+            NotificationMode: mode),
+            marksWindowOpen: false);
+    }
+
+    public void SendOpenUpdateWindow(UpdateWindowPayload payload)
+    {
+        DispatchUpdateUiCommand(new HostToWorkerMessage(
+            HostCommandType.OpenUpdateWindow,
+            UpdatePayload: payload),
+            marksWindowOpen: true);
+    }
+
+    public void SendUpdateStateChanged(UpdateWindowPayload payload)
+    {
+        bool canDeliver;
+        lock (_gate)
+        {
+            canDeliver = !_shuttingDown && !_disposed && !_isSuspended && _pipeServer is { IsConnected: true };
+        }
+
+        if (canDeliver)
+        {
+            _ = SendHostCommandAsync(new HostToWorkerMessage(
+                HostCommandType.UpdateStateChanged,
+                UpdatePayload: payload));
+        }
+    }
+
+    private void DispatchUpdateUiCommand(HostToWorkerMessage message, bool marksWindowOpen)
+    {
+        bool sendNow = false;
+        bool startUiOnly = false;
+        bool resumeKernelOnly = false;
+
+        lock (_gate)
+        {
+            if (_shuttingDown || _disposed) return;
+
+            if (marksWindowOpen)
+            {
+                _updateWindowOpen = true;
+            }
+
+            if (_workerProcess is { HasExited: false })
+            {
+                if (_isSuspended)
+                {
+                    _resumedForUpdateUi = true;
+                    resumeKernelOnly = true;
+                }
+                else if (_pipeServer is { IsConnected: true })
+                {
+                    sendNow = true;
+                }
+                else
+                {
+                    _pendingUiCommands.Enqueue(message);
+                }
+            }
+            else
+            {
+                _isUiOnlyWorker = !_desiredEnabled;
+                _pendingUiCommands.Enqueue(message);
+                startUiOnly = true;
+            }
+        }
+
+        if (resumeKernelOnly)
+        {
+            if (ResumeWorkerKernelOnly())
+            {
+                _ = SendHostCommandAsync(message);
+            }
+        }
+        else if (sendNow)
+        {
+            _ = SendHostCommandAsync(message);
+        }
+        else if (startUiOnly)
+        {
+            StartWorkerAndPipe(uiOnly: !_desiredEnabled);
+        }
+    }
+
+    private void StartWorkerAndPipe(bool uiOnly = false)
     {
         string workerPath = Path.Combine(AppContext.BaseDirectory, WorkerExeName);
         if (!File.Exists(workerPath))
@@ -228,7 +348,11 @@ public sealed class WorkerSupervisor : IDisposable
             _pipeServer = pipe;
             _ipcCts = cts;
             _isSuspended = false;
-            SetStatusLocked(WorkerStatus.Starting);
+            _isUiOnlyWorker = uiOnly;
+            if (!uiOnly)
+            {
+                SetStatusLocked(WorkerStatus.Starting);
+            }
         }
 
         _ = RunPipeServerLoopAsync(pipe, cts.Token);
@@ -238,7 +362,7 @@ public sealed class WorkerSupervisor : IDisposable
             var psi = new ProcessStartInfo
             {
                 FileName = workerPath,
-                Arguments = "--hosted",
+                Arguments = uiOnly ? "--hosted --ui-only" : "--hosted",
                 UseShellExecute = false,
                 WorkingDirectory = AppContext.BaseDirectory,
             };
@@ -317,13 +441,31 @@ public sealed class WorkerSupervisor : IDisposable
         switch (msg.Type)
         {
             case WorkerEventType.Ready:
+                List<HostToWorkerMessage>? queued = null;
                 lock (_gate)
                 {
                     _consecutiveCrashes = 0;
-                    if (_desiredEnabled && !_isSuspended)
+                    if (_desiredEnabled && !_isSuspended && !_isUiOnlyWorker)
                     {
                         SetStatusLocked(WorkerStatus.Running);
                     }
+
+                    if (_pendingUiCommands.Count > 0)
+                    {
+                        queued = new List<HostToWorkerMessage>(_pendingUiCommands);
+                        _pendingUiCommands.Clear();
+                    }
+                }
+
+                if (queued is not null)
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        foreach (var cmd in queued)
+                        {
+                            await SendHostCommandAsync(cmd).ConfigureAwait(false);
+                        }
+                    });
                 }
                 break;
 
@@ -340,6 +482,43 @@ public sealed class WorkerSupervisor : IDisposable
                 {
                     _settings.SetAlwaysOnTop(alwaysOnTop);
                 }
+                break;
+
+            case WorkerEventType.RequestUpdateCheck:
+                _dispatchToUi(() => UpdateCheckRequested?.Invoke(this, EventArgs.Empty));
+                break;
+
+            case WorkerEventType.RequestStartDownload:
+                _dispatchToUi(() => StartDownloadRequested?.Invoke(this, EventArgs.Empty));
+                break;
+
+            case WorkerEventType.RequestCancelDownload:
+                _dispatchToUi(() => CancelDownloadRequested?.Invoke(this, EventArgs.Empty));
+                break;
+
+            case WorkerEventType.RequestSkipVersion:
+                if (!string.IsNullOrWhiteSpace(msg.StringValue))
+                {
+                    string ver = msg.StringValue;
+                    _dispatchToUi(() => SkipVersionRequested?.Invoke(this, ver));
+                }
+                break;
+
+            case WorkerEventType.UpdateSettingsChanged:
+                if (msg.UpdateSettings is not null)
+                {
+                    var updSettings = msg.UpdateSettings;
+                    _dispatchToUi(() => UpdateSettingsChanged?.Invoke(this, updSettings));
+                }
+                break;
+
+            case WorkerEventType.ToastActionInvoked:
+                string action = msg.StringValue ?? "open";
+                _dispatchToUi(() => ToastActionInvoked?.Invoke(this, action));
+                break;
+
+            case WorkerEventType.UpdateWindowClosed:
+                HandleUpdateWindowClosed();
                 break;
         }
     }
@@ -388,39 +567,88 @@ public sealed class WorkerSupervisor : IDisposable
         }
     }
 
-    private void ResumeWorker()
+    private void HandleUpdateWindowClosed()
+    {
+        bool shouldSuspend = false;
+        bool shouldShutdownUiOnly = false;
+
+        lock (_gate)
+        {
+            _updateWindowOpen = false;
+            if (!_desiredEnabled)
+            {
+                if (_isUiOnlyWorker)
+                {
+                    shouldShutdownUiOnly = true;
+                }
+                else if (_resumedForUpdateUi && !_isSuspended)
+                {
+                    _resumedForUpdateUi = false;
+                    shouldSuspend = true;
+                }
+            }
+        }
+
+        if (shouldShutdownUiOnly)
+        {
+            _ = SendHostCommandAsync(new HostToWorkerMessage(HostCommandType.Shutdown));
+        }
+        else if (shouldSuspend)
+        {
+            _ = RequestSuspendAsync();
+        }
+    }
+
+    private bool ResumeWorkerKernelOnly()
     {
         int pid;
         lock (_gate)
         {
             pid = _workerPid;
-            if (!_isSuspended || pid <= 0) return;
+            if (!_isSuspended || pid <= 0) return false;
         }
 
         nint hProc = SharedNativeMethods.OpenProcess(SharedNativeMethods.PROCESS_SUSPEND_RESUME, false, (uint)pid);
-        if (hProc != 0)
+        if (hProc == 0) return false;
+
+        try
         {
-            try
+            int ntStatus = SharedNativeMethods.NtResumeProcess(hProc);
+            if (ntStatus == 0)
             {
-                int ntStatus = SharedNativeMethods.NtResumeProcess(hProc);
-                if (ntStatus == 0)
+                lock (_gate)
                 {
-                    lock (_gate)
-                    {
-                        _isSuspended = false;
-                        SetStatusLocked(WorkerStatus.Running);
-                    }
+                    _isSuspended = false;
                 }
-                else
-                {
-                    CrashLogger.LogMessage("WorkerSupervisor", $"NtResumeProcess failed with status 0x{ntStatus:X8}");
-                    return;
-                }
+                return true;
             }
-            finally
-            {
-                SharedNativeMethods.CloseHandle(hProc);
-            }
+            CrashLogger.LogMessage("WorkerSupervisor", $"NtResumeProcess (UI-only) failed with status 0x{ntStatus:X8}");
+            return false;
+        }
+        finally
+        {
+            SharedNativeMethods.CloseHandle(hProc);
+        }
+    }
+
+    private void ResumeWorker()
+    {
+        bool wasSuspended;
+        lock (_gate)
+        {
+            wasSuspended = _isSuspended;
+        }
+
+        if (wasSuspended && !ResumeWorkerKernelOnly())
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            _isUiOnlyWorker = false;
+            _resumedForUpdateUi = false;
+            SetStatusLocked(WorkerStatus.Running);
         }
 
         _ = SendHostCommandAsync(new HostToWorkerMessage(HostCommandType.Resume));
@@ -471,6 +699,9 @@ public sealed class WorkerSupervisor : IDisposable
             _workerProcess = null;
             _workerPid = 0;
             _isSuspended = false;
+            _isUiOnlyWorker = false;
+            _resumedForUpdateUi = false;
+            _updateWindowOpen = false;
             shouldRecover = !_shuttingDown && !_disposed && _desiredEnabled;
         }
 

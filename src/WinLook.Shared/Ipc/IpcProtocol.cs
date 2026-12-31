@@ -2,6 +2,7 @@ using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using WinLook.Models;
 
 namespace WinLook.Ipc;
 
@@ -22,6 +23,9 @@ public enum HostCommandType
     AppearanceChanged = 4,
     Shutdown = 5,
     EnergySaverChanged = 6,
+    ShowUpdateToast = 7,
+    OpenUpdateWindow = 8,
+    UpdateStateChanged = 9,
 }
 
 public enum WorkerEventType
@@ -30,6 +34,13 @@ public enum WorkerEventType
     Suspended = 2,
     Resumed = 3,
     AlwaysOnTopChanged = 4,
+    RequestUpdateCheck = 5,
+    RequestStartDownload = 6,
+    RequestCancelDownload = 7,
+    RequestSkipVersion = 8,
+    UpdateSettingsChanged = 9,
+    UpdateWindowClosed = 10,
+    ToastActionInvoked = 11,
 }
 
 public sealed record QuickLookSettings(
@@ -41,16 +52,24 @@ public sealed record QuickLookSettings(
 public sealed record HostToWorkerMessage(
     HostCommandType Type,
     QuickLookSettings? Settings = null,
-    bool? BoolValue = null);
+    bool? BoolValue = null,
+    UpdateWindowPayload? UpdatePayload = null,
+    UpdateNotificationMode? NotificationMode = null);
 
 public sealed record WorkerToHostMessage(
     WorkerEventType Type,
-    bool? BoolValue = null);
+    bool? BoolValue = null,
+    string? StringValue = null,
+    UpdateSettings? UpdateSettings = null);
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(HostToWorkerMessage))]
 [JsonSerializable(typeof(WorkerToHostMessage))]
 [JsonSerializable(typeof(QuickLookSettings))]
+[JsonSerializable(typeof(UpdateSettings))]
+[JsonSerializable(typeof(UpdateReleaseInfo))]
+[JsonSerializable(typeof(UpdateProgressInfo))]
+[JsonSerializable(typeof(UpdateWindowPayload))]
 internal sealed partial class IpcJsonContext : JsonSerializerContext
 {
 }

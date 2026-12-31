@@ -35,6 +35,19 @@ public sealed unsafe class TrayIconService : IDisposable
     private const uint CmdToggleAutoPlayMedia = 1204;
     private const uint CmdToggleAutoResizeToContent = 1206;
     private const uint CmdToggleStartup = 1205;
+
+    private const uint CmdUpdateAvailableBanner = 1300;
+    private const uint CmdCheckForUpdatesNow = 1301;
+    private const uint CmdUpdateAutoOff = 1310;
+    private const uint CmdUpdateEvery1Day = 1311;
+    private const uint CmdUpdateEvery3Days = 1312;
+    private const uint CmdUpdateEvery7Days = 1313;
+    private const uint CmdUpdateEvery14Days = 1314;
+    private const uint CmdUpdateEvery30Days = 1315;
+    private const uint CmdUpdateCustomInterval = 1316;
+    private const uint CmdToggleSilentUpdateNotif = 1320;
+    private const uint CmdOpenUpdateSettings = 1321;
+
     private const uint CmdExit = 1999;
 
     private readonly ConcurrentQueue<Action> _dispatchQueue = new();
@@ -45,6 +58,7 @@ public sealed unsafe class TrayIconService : IDisposable
     private StartupService? _startup;
     private SettingsService? _settings;
     private WorkerSupervisor? _supervisor;
+    private UpdateService? _updates;
     private Action? _onExitRequested;
 
     private nint _hwnd;
@@ -66,16 +80,19 @@ public sealed unsafe class TrayIconService : IDisposable
         StartupService startup,
         SettingsService settings,
         WorkerSupervisor supervisor,
+        UpdateService updates,
         Action onExitRequested)
     {
         _keepAwake = keepAwake;
         _startup = startup;
         _settings = settings;
         _supervisor = supervisor;
+        _updates = updates;
         _onExitRequested = onExitRequested;
 
         _keepAwake.StateChanged += OnKeepAwakeStateChanged;
         _supervisor.StatusChanged += OnWorkerStatusChanged;
+        _updates.StateChanged += OnUpdateStateChanged;
 
         AddOrUpdateTrayIcon();
     }
@@ -144,6 +161,14 @@ public sealed unsafe class TrayIconService : IDisposable
         }
     }
 
+    private void OnUpdateStateChanged(object? sender, EventArgs e)
+    {
+        if (!_disposed)
+        {
+            AddOrUpdateTrayIcon();
+        }
+    }
+
     private void AddOrUpdateTrayIcon()
     {
         if (_hwnd == 0 || _keepAwake is null || _supervisor is null) return;
@@ -163,7 +188,11 @@ public sealed unsafe class TrayIconService : IDisposable
             _ => _supervisor.IsQuickPreviewEnabled ? "Quick Preview: On" : "Quick Preview: Off",
         };
 
-        string tooltip = $"WinLook\n{state.ToTooltipSuffix()}\n{previewStatus}";
+        string updateSuffix = _updates?.PendingUpdate is { } pending
+            ? $"\nUpdate Available: v{pending.LatestVersion}"
+            : string.Empty;
+
+        string tooltip = $"WinLook\n{state.ToTooltipSuffix()}\n{previewStatus}{updateSuffix}";
         if (tooltip.Length >= 127)
         {
             tooltip = tooltip[..127];
@@ -258,15 +287,21 @@ public sealed unsafe class TrayIconService : IDisposable
         bool autoPlayMediaOn = _settings.GetAutoPlayMedia();
         bool autoResizeOn = _settings.GetAutoResizeToContent();
         bool startupOn = _startup.IsEnabled();
+        var pendingUpdate = _updates?.PendingUpdate;
+        bool autoUpdateOn = _settings.GetAutoUpdateEnabled();
+        int updateDays = _settings.GetUpdateCheckIntervalDays();
+        var notifMode = _settings.GetUpdateNotificationMode();
 
         nint hMenu = HostNativeMethods.CreatePopupMenu();
         nint hKeepAwakeMenu = HostNativeMethods.CreatePopupMenu();
         nint hPreviewOptionsMenu = HostNativeMethods.CreatePopupMenu();
-        if (hMenu == 0 || hKeepAwakeMenu == 0 || hPreviewOptionsMenu == 0)
+        nint hUpdatesMenu = HostNativeMethods.CreatePopupMenu();
+        if (hMenu == 0 || hKeepAwakeMenu == 0 || hPreviewOptionsMenu == 0 || hUpdatesMenu == 0)
         {
             if (hMenu != 0) HostNativeMethods.DestroyMenu(hMenu);
             if (hKeepAwakeMenu != 0) HostNativeMethods.DestroyMenu(hKeepAwakeMenu);
             if (hPreviewOptionsMenu != 0) HostNativeMethods.DestroyMenu(hPreviewOptionsMenu);
+            if (hUpdatesMenu != 0) HostNativeMethods.DestroyMenu(hUpdatesMenu);
             return;
         }
 
@@ -326,6 +361,50 @@ public sealed unsafe class TrayIconService : IDisposable
             uint autoResizeFlags = HostNativeMethods.MF_STRING | (autoResizeOn ? HostNativeMethods.MF_CHECKED : HostNativeMethods.MF_UNCHECKED);
             HostNativeMethods.AppendMenuW(hPreviewOptionsMenu, autoResizeFlags, CmdToggleAutoResizeToContent, "Auto-Resize Window to Content");
 
+            // Build Updates submenu
+            string checkNowLabel = pendingUpdate is not null
+                ? $"View Update (v{pendingUpdate.LatestVersion})..."
+                : "Check for Updates Now";
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, HostNativeMethods.MF_STRING, CmdCheckForUpdatesNow, checkNowLabel);
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, HostNativeMethods.MF_SEPARATOR, 0, null);
+
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, HostNativeMethods.MF_STRING, CmdUpdateAutoOff, "Auto-Check: Off");
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, HostNativeMethods.MF_STRING, CmdUpdateEvery1Day, "Check Every Day");
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, HostNativeMethods.MF_STRING, CmdUpdateEvery3Days, "Check Every 3 Days");
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, HostNativeMethods.MF_STRING, CmdUpdateEvery7Days, "Check Every 7 Days");
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, HostNativeMethods.MF_STRING, CmdUpdateEvery14Days, "Check Every 14 Days");
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, HostNativeMethods.MF_STRING, CmdUpdateEvery30Days, "Check Every 30 Days");
+
+            bool isPresetDay = updateDays is 1 or 3 or 7 or 14 or 30;
+            string customLabel = autoUpdateOn && !isPresetDay
+                ? $"Every {updateDays} Days (Custom)..."
+                : "Custom Interval...";
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, HostNativeMethods.MF_STRING, CmdUpdateCustomInterval, customLabel);
+
+            uint activeUpdateScheduleCmd = !autoUpdateOn
+                ? CmdUpdateAutoOff
+                : updateDays switch
+                {
+                    1 => CmdUpdateEvery1Day,
+                    3 => CmdUpdateEvery3Days,
+                    7 => CmdUpdateEvery7Days,
+                    14 => CmdUpdateEvery14Days,
+                    30 => CmdUpdateEvery30Days,
+                    _ => CmdUpdateCustomInterval,
+                };
+            HostNativeMethods.CheckMenuRadioItem(hUpdatesMenu, CmdUpdateAutoOff, CmdUpdateCustomInterval, activeUpdateScheduleCmd, HostNativeMethods.MF_BYCOMMAND);
+
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, HostNativeMethods.MF_SEPARATOR, 0, null);
+            uint silentNotifFlags = HostNativeMethods.MF_STRING | (notifMode == UpdateNotificationMode.Silent ? HostNativeMethods.MF_CHECKED : HostNativeMethods.MF_UNCHECKED);
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, silentNotifFlags, CmdToggleSilentUpdateNotif, "Silent Update Notifications");
+            HostNativeMethods.AppendMenuW(hUpdatesMenu, HostNativeMethods.MF_STRING, CmdOpenUpdateSettings, "Update Settings...");
+
+            if (pendingUpdate is not null)
+            {
+                HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_STRING, CmdUpdateAvailableBanner, $"Update Available (v{pendingUpdate.LatestVersion})...");
+                HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_SEPARATOR, 0, null);
+            }
+
             if (crashedPaused)
             {
                 HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_STRING, CmdRestartQuickPreview, "Restart Quick Preview (Paused)");
@@ -335,6 +414,13 @@ public sealed unsafe class TrayIconService : IDisposable
             HostNativeMethods.AppendMenuW(hMenu, previewFlags, CmdToggleQuickPreview, "Spacebar Quick Preview");
             HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_POPUP, (nuint)hKeepAwakeMenu, keepAwakeLabel);
             HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_POPUP, (nuint)hPreviewOptionsMenu, "Preview Options");
+
+            string updatesMenuLabel = !autoUpdateOn
+                ? "Updates (Auto-Check Off)"
+                : pendingUpdate is not null
+                    ? $"Updates (v{pendingUpdate.LatestVersion} Ready)"
+                    : $"Updates (Every {updateDays}d)";
+            HostNativeMethods.AppendMenuW(hMenu, HostNativeMethods.MF_POPUP, (nuint)hUpdatesMenu, updatesMenuLabel);
 
             uint startupFlags = HostNativeMethods.MF_STRING | (startupOn ? HostNativeMethods.MF_CHECKED : HostNativeMethods.MF_UNCHECKED);
             HostNativeMethods.AppendMenuW(hMenu, startupFlags, CmdToggleStartup, "Run on Startup");
@@ -355,7 +441,7 @@ public sealed unsafe class TrayIconService : IDisposable
 
             HostNativeMethods.PostMessageW(_hwnd, 0, 0, 0);
 
-            HandleMenuCommand(selected, quickPreviewOn, alwaysOnTopOn, closeOnFocusLostOn, autoPlayMediaOn, autoResizeOn, startupOn);
+            HandleMenuCommand(selected, quickPreviewOn, alwaysOnTopOn, closeOnFocusLostOn, autoPlayMediaOn, autoResizeOn, startupOn, notifMode);
         }
         finally
         {
@@ -363,7 +449,15 @@ public sealed unsafe class TrayIconService : IDisposable
         }
     }
 
-    private void HandleMenuCommand(uint cmd, bool quickPreviewOn, bool alwaysOnTopOn, bool closeOnFocusLostOn, bool autoPlayMediaOn, bool autoResizeOn, bool startupOn)
+    private void HandleMenuCommand(
+        uint cmd,
+        bool quickPreviewOn,
+        bool alwaysOnTopOn,
+        bool closeOnFocusLostOn,
+        bool autoPlayMediaOn,
+        bool autoResizeOn,
+        bool startupOn,
+        UpdateNotificationMode notifMode)
     {
         if (_keepAwake is null || _startup is null || _settings is null || _supervisor is null) return;
 
@@ -416,6 +510,46 @@ public sealed unsafe class TrayIconService : IDisposable
                 break;
             case CmdToggleStartup:
                 _startup.SetEnabled(!startupOn);
+                break;
+            case CmdUpdateAvailableBanner:
+                _updates?.OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: false);
+                break;
+            case CmdCheckForUpdatesNow:
+                if (_updates?.PendingUpdate is not null)
+                {
+                    _updates.OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: false);
+                }
+                else
+                {
+                    _updates?.CheckForUpdatesManual();
+                }
+                break;
+            case CmdUpdateAutoOff:
+                _updates?.SetAutoCheckSchedule(enabled: false);
+                break;
+            case CmdUpdateEvery1Day:
+                _updates?.SetAutoCheckSchedule(enabled: true, intervalDays: 1);
+                break;
+            case CmdUpdateEvery3Days:
+                _updates?.SetAutoCheckSchedule(enabled: true, intervalDays: 3);
+                break;
+            case CmdUpdateEvery7Days:
+                _updates?.SetAutoCheckSchedule(enabled: true, intervalDays: 7);
+                break;
+            case CmdUpdateEvery14Days:
+                _updates?.SetAutoCheckSchedule(enabled: true, intervalDays: 14);
+                break;
+            case CmdUpdateEvery30Days:
+                _updates?.SetAutoCheckSchedule(enabled: true, intervalDays: 30);
+                break;
+            case CmdUpdateCustomInterval:
+            case CmdOpenUpdateSettings:
+                _updates?.OpenUpdateWindow(focusSettings: true, triggerCheckIfIdle: false);
+                break;
+            case CmdToggleSilentUpdateNotif:
+                _updates?.SetNotificationMode(notifMode == UpdateNotificationMode.Silent
+                    ? UpdateNotificationMode.WithSound
+                    : UpdateNotificationMode.Silent);
                 break;
             case CmdExit:
                 _onExitRequested?.Invoke();
@@ -563,6 +697,7 @@ public sealed unsafe class TrayIconService : IDisposable
 
         if (_keepAwake is not null) _keepAwake.StateChanged -= OnKeepAwakeStateChanged;
         if (_supervisor is not null) _supervisor.StatusChanged -= OnWorkerStatusChanged;
+        if (_updates is not null) _updates.StateChanged -= OnUpdateStateChanged;
 
         if (_iconAdded && _hwnd != 0)
         {

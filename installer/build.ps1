@@ -63,7 +63,6 @@ $prunePatterns = @(
     'Microsoft.Web.WebView2.*',
     'WebView2Loader.dll',
     'Microsoft.Security.Authentication.OAuth.*',
-    'Microsoft.Windows.AppNotifications.*',
     'Microsoft.Windows.PushNotifications.*',
     'Microsoft.Windows.Storage.Pickers.*',
     'Microsoft.Windows.Security.AccessControl.*',
@@ -77,7 +76,7 @@ foreach ($pattern in $prunePatterns) {
     Get-ChildItem -Path $pubDir -Filter $pattern -File -ErrorAction SilentlyContinue | Remove-Item -Force
 }
 
-foreach ($required in @("WinLook.exe", "WinLook.Preview.exe", "App.xbf", "WinLook.Preview.pri", "Views\PreviewWindow.xbf")) {
+foreach ($required in @("WinLook.exe", "WinLook.Preview.exe", "App.xbf", "WinLook.Preview.pri", "Views\PreviewWindow.xbf", "Views\UpdateWindow.xbf")) {
     $p = Join-Path $pubDir $required
     if (-not (Test-Path $p)) { throw "Missing required artifact in publish output: $required" }
 }

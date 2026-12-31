@@ -77,6 +77,11 @@
 - **Flexible Modes & Presets:** Choose **Off**, **Keep System Awake**, or **Keep Display Awake**, paired with **Indefinite**, **30 minutes**, **1 hour**, or **2 hours** one-shot timers (zero polling).
 - **Theme-Aware Dynamic System Tray:** Pure Win32 `Shell_NotifyIconW` tray icon and native Windows 11 Dark/Light context menu that automatically adapts to taskbar theme changes and shows live Keep Awake status via an accent indicator dot and tooltip countdown.
 
+### Built-In GitHub Releases Auto-Updater
+- **Zero-Hang Background Checks & Offline Guard:** Periodically checks GitHub Releases (`Cedrickylo/win-look`) in the background using a zero-polling one-shot timer and `ETag` caching, automatically skipping checks when offline without errors.
+- **Flexible Cadence & Silent Windows 11 Notifications:** Configure automatic checks to run **Off**, every **1 / 3 / 7 / 14 / 30 days**, or any **custom number of days (1–365)**, with silent-by-default native Windows 11 toast notifications (configurable to sound or tray-only).
+- **Native WinUI 3 Release Notes & Hands-Free Update:** View formatted GitHub release notes inside a Mica-styled WinUI 3 window and click **Download & Update** to download, verify the **SHA-256** checksum against `SHA256SUMS.txt`, and automatically upgrade and relaunch either the per-user installer or portable edition.
+
 ### Ultra-Low-Resource & Battery-First Engineering
 - **Permanent Efficiency Mode (EcoQoS):** The Win32 tray host runs continuously in Windows 11 EcoQoS (`~10 MB` idle RAM) with zero polling timers.
 - **Idle Memory Trimming & Kernel Suspend:** The WinUI 3 preview worker drops into EcoQoS and trims its working set (`~17 MB` idle RAM) once previews close; toggling **Spacebar Quick Preview** off in the tray menu suspends the worker via `NtSuspendProcess` (`0%` CPU) for instant resume later.
@@ -120,6 +125,7 @@
 - **Spacebar Quick Preview** — Toggle global preview hook on/off (suspends worker kernel threads when off)
 - **Keep Awake** — Switch between `Off`, `Keep System Awake`, and `Keep Display Awake`, plus duration presets (`Indefinite`, `30 minutes`, `1 hour`, `2 hours`)
 - **Preview Options** — Toggle `Keep Preview Always on Top`, `Close When Focus Lost`, `Auto-Play Media`, and `Auto-Resize Window to Content`
+- **Updates** — Check GitHub Releases manually, set automatic check intervals (`Off`, `1 / 3 / 7 / 14 / 30` days, or custom days), toggle silent Windows 11 update notifications, or view release notes and auto-update
 - **Run on Startup** — Toggle per-user Windows sign-in startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`)
 - **Exit** — Gracefully shuts down both the preview worker and tray host
 

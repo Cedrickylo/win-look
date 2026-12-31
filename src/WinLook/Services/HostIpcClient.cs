@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using WinLook.Ipc;
 using WinLook.Logging;
+using WinLook.Models;
 
 namespace WinLook.Services;
 
@@ -21,6 +22,9 @@ public sealed class HostIpcClient : IDisposable
     public event EventHandler? AppearanceChanged;
     public event EventHandler<bool>? EnergySaverChanged;
     public event EventHandler? ShutdownRequested;
+    public event EventHandler<(UpdateWindowPayload Payload, UpdateNotificationMode Mode)>? ShowUpdateToastReceived;
+    public event EventHandler<UpdateWindowPayload>? OpenUpdateWindowReceived;
+    public event EventHandler<UpdateWindowPayload>? UpdateStateChangedReceived;
 
     public void Start()
     {
@@ -87,6 +91,15 @@ public sealed class HostIpcClient : IDisposable
                         break;
                     case HostCommandType.EnergySaverChanged when msg.BoolValue is bool energySaverOn:
                         EnergySaverChanged?.Invoke(this, energySaverOn);
+                        break;
+                    case HostCommandType.ShowUpdateToast when msg.UpdatePayload is not null:
+                        ShowUpdateToastReceived?.Invoke(this, (msg.UpdatePayload, msg.NotificationMode ?? UpdateNotificationMode.Silent));
+                        break;
+                    case HostCommandType.OpenUpdateWindow when msg.UpdatePayload is not null:
+                        OpenUpdateWindowReceived?.Invoke(this, msg.UpdatePayload);
+                        break;
+                    case HostCommandType.UpdateStateChanged when msg.UpdatePayload is not null:
+                        UpdateStateChangedReceived?.Invoke(this, msg.UpdatePayload);
                         break;
                     case HostCommandType.Shutdown:
                         ShutdownRequested?.Invoke(this, EventArgs.Empty);

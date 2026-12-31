@@ -1,7 +1,7 @@
 ; WinLook installer (Inno Setup 6.6+). Build: installer\build.ps1
 #define AppName "WinLook"
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #define AppExe "WinLook.exe"
 #define WorkerExe "WinLook.Preview.exe"
@@ -52,12 +52,18 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Flags: nowait skipifnotsilent; Check: IsAutoUpdate
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM {#WorkerExe}"; Flags: runhidden skipifdoesntexist; RunOnceId: "KillWinLookWorker"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM {#AppExe}"; Flags: runhidden skipifdoesntexist; RunOnceId: "KillWinLook"
 
 [Code]
+function IsAutoUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:AUTOUPDATE|0}') <> '0';
+end;
+
 procedure StopRunningWinLook();
 var
   ResultCode: Integer;

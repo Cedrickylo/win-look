@@ -39,16 +39,6 @@ internal static class Program
         using var supervisor = new WorkerSupervisor(settings, trayIcon.Dispatch);
         supervisor.NotifyEnergySaverChanged(energySaver.IsEnergySaverActive);
 
-        energySaver.EnergySaverChanged += (_, isActive) =>
-        {
-            ResourceOptimizer.SetEnergySaverMode(isActive);
-            supervisor.NotifyEnergySaverChanged(isActive);
-            if (isActive)
-            {
-                ResourceOptimizer.TrimMemoryToIdleBaseline();
-            }
-        };
-
         bool exiting = false;
         void RequestExit()
         {
@@ -57,8 +47,53 @@ internal static class Program
             HostNativeMethods.PostQuitMessage(0);
         }
 
-        trayIcon.Attach(keepAwake, startup, settings, supervisor, RequestExit);
+        var updateInstaller = new UpdateInstaller();
+        using var updateService = new UpdateService(settings, updateInstaller, trayIcon.Dispatch, RequestExit);
+        updateService.SetEnergySaverActive(energySaver.IsEnergySaverActive);
+
+        energySaver.EnergySaverChanged += (_, isActive) =>
+        {
+            ResourceOptimizer.SetEnergySaverMode(isActive);
+            supervisor.NotifyEnergySaverChanged(isActive);
+            updateService.SetEnergySaverActive(isActive);
+            if (isActive)
+            {
+                ResourceOptimizer.TrimMemoryToIdleBaseline();
+            }
+        };
+
+        updateService.UpdateToastRequested += (_, toast) =>
+            supervisor.SendShowUpdateToast(toast.Release, toast.Mode);
+        updateService.OpenUpdateWindowRequested += (_, payload) =>
+            supervisor.SendOpenUpdateWindow(payload);
+        updateService.UpdatePayloadChanged += (_, payload) =>
+            supervisor.SendUpdateStateChanged(payload);
+
+        supervisor.UpdateCheckRequested += (_, _) =>
+            _ = updateService.CheckForUpdatesAsync(isManual: true, openWindow: false);
+        supervisor.StartDownloadRequested += (_, _) =>
+            updateService.StartDownloadAndInstall();
+        supervisor.CancelDownloadRequested += (_, _) =>
+            updateService.CancelDownload();
+        supervisor.SkipVersionRequested += (_, version) =>
+            updateService.SkipVersion(version);
+        supervisor.UpdateSettingsChanged += (_, updSettings) =>
+            updateService.ApplySettings(updSettings);
+        supervisor.ToastActionInvoked += (_, action) =>
+        {
+            if (string.Equals(action, "download", StringComparison.OrdinalIgnoreCase))
+            {
+                updateService.OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: false, autoStartDownload: true);
+            }
+            else
+            {
+                updateService.OpenUpdateWindow(focusSettings: false, triggerCheckIfIdle: false);
+            }
+        };
+
+        trayIcon.Attach(keepAwake, startup, settings, supervisor, updateService, RequestExit);
         supervisor.Start();
+        updateService.Start();
 
         _ = Task.Delay(1500).ContinueWith(_ => ResourceOptimizer.TrimMemoryToIdleBaseline(), TaskScheduler.Default);
 

@@ -1,0 +1,410 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="WinLook.Views.UpdateWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="WinLook Updates">
+
+    <Grid
+        x:Name="RootGrid"
+        Background="Transparent">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="40" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Solid fallback layer when Mica transparency is disabled or Energy Saver is active -->
+        <Border
+            x:Name="SolidFallbackLayer"
+            Grid.RowSpan="3"
+            IsHitTestVisible="False"
+            Opacity="0" />
+
+        <!-- Native Win11 Extended Title Bar -->
+        <Grid
+            x:Name="AppTitleBar"
+            Grid.Row="0"
+            Padding="16,0,48,0"
+            Background="Transparent">
+            <StackPanel
+                Orientation="Horizontal"
+                Spacing="10"
+                VerticalAlignment="Center">
+                <Image
+                    x:Name="TitleBarIcon"
+                    Width="16"
+                    Height="16"
+                    VerticalAlignment="Center" />
+                <TextBlock
+                    Text="WinLook Updates"
+                    FontFamily="Segoe UI Variable"
+                    FontSize="12.5"
+                    FontWeight="SemiBold"
+                    VerticalAlignment="Center"
+                    Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Main Content Area -->
+        <Grid
+            Grid.Row="1"
+            Padding="20,8,20,16"
+            RowSpacing="12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Update Status Header -->
+            <Grid Grid.Row="0" ColumnSpacing="14">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+
+                <Border
+                    Grid.Column="0"
+                    Width="44"
+                    Height="44"
+                    CornerRadius="10"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    VerticalAlignment="Center">
+                    <FontIcon
+                        x:Name="HeaderStatusIcon"
+                        FontFamily="Segoe Fluent Icons"
+                        Glyph="&#xE896;"
+                        FontSize="20"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                </Border>
+
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                    <TextBlock
+                        x:Name="HeadlineText"
+                        Text="Checking for Updates..."
+                        FontFamily="Segoe UI Variable"
+                        FontSize="18"
+                        FontWeight="SemiBold"
+                        TextTrimming="CharacterEllipsis"
+                        Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock
+                            x:Name="SubheadlineText"
+                            Text="Contacting GitHub Releases"
+                            FontFamily="Segoe UI Variable"
+                            FontSize="12.5"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            VerticalAlignment="Center" />
+                        <Border
+                            x:Name="PackageBadge"
+                            Visibility="Collapsed"
+                            CornerRadius="4"
+                            Padding="6,1,6,2"
+                            Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                            VerticalAlignment="Center">
+                            <TextBlock
+                                x:Name="PackageBadgeText"
+                                FontFamily="Segoe UI Variable"
+                                FontSize="11"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Border>
+                    </StackPanel>
+                </StackPanel>
+            </Grid>
+
+            <!-- Inline Status / Offline / Error InfoBar -->
+            <InfoBar
+                x:Name="StatusInfoBar"
+                Grid.Row="1"
+                IsOpen="False"
+                IsClosable="False"
+                Severity="Informational" />
+
+            <!-- Download & Verification Progress Card -->
+            <Border
+                x:Name="ProgressCard"
+                Grid.Row="2"
+                Visibility="Collapsed"
+                CornerRadius="8"
+                Padding="14,12"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1">
+                <StackPanel Spacing="8">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="ProgressStatusText"
+                            Grid.Column="0"
+                            Text="Downloading..."
+                            FontFamily="Segoe UI Variable"
+                            FontSize="12.5"
+                            Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            x:Name="ProgressPercentText"
+                            Grid.Column="1"
+                            FontFamily="Segoe UI Variable"
+                            FontSize="12.5"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                            VerticalAlignment="Center" />
+                    </Grid>
+                    <ProgressBar
+                        x:Name="DownloadProgressBar"
+                        Minimum="0"
+                        Maximum="100"
+                        IsIndeterminate="False" />
+                </StackPanel>
+            </Border>
+
+            <!-- Scrollable GitHub Release Notes Card -->
+            <Border
+                x:Name="ReleaseNotesCard"
+                Grid.Row="3"
+                CornerRadius="8"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <Grid
+                        Grid.Row="0"
+                        Padding="14,10,14,9"
+                        BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                        BorderThickness="0,0,0,1">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="ReleaseNotesHeaderText"
+                            Grid.Column="0"
+                            Text="Release Notes"
+                            FontFamily="Segoe UI Variable"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            x:Name="ReleaseDateText"
+                            Grid.Column="1"
+                            FontFamily="Segoe UI Variable"
+                            FontSize="11.5"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            VerticalAlignment="Center" />
+                    </Grid>
+
+                    <ScrollViewer
+                        Grid.Row="1"
+                        Padding="14,12,14,12"
+                        VerticalScrollBarVisibility="Auto"
+                        HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel x:Name="ReleaseNotesPanel" Spacing="2" />
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+
+            <!-- Update Settings Expander -->
+            <Expander
+                x:Name="SettingsExpander"
+                Grid.Row="4"
+                HorizontalAlignment="Stretch"
+                HorizontalContentAlignment="Stretch"
+                IsExpanded="False">
+                <Expander.Header>
+                    <Grid Padding="0,2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE713;" FontSize="14" />
+                            <TextBlock
+                                Text="Update Settings"
+                                FontFamily="Segoe UI Variable"
+                                FontSize="13"
+                                FontWeight="SemiBold"
+                                VerticalAlignment="Center" />
+                        </StackPanel>
+                        <TextBlock
+                            x:Name="SettingsSummaryText"
+                            Grid.Column="1"
+                            FontFamily="Segoe UI Variable"
+                            FontSize="12"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            VerticalAlignment="Center" />
+                    </Grid>
+                </Expander.Header>
+
+                <StackPanel Spacing="12" Padding="2,4,2,2">
+                    <!-- Automatic Check Toggle -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                            <TextBlock
+                                Text="Check for updates automatically"
+                                FontFamily="Segoe UI Variable"
+                                FontSize="13" />
+                            <TextBlock
+                                Text="Checks GitHub Releases in the background when online"
+                                FontFamily="Segoe UI Variable"
+                                FontSize="11.5"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                        <ToggleSwitch
+                            x:Name="AutoCheckToggle"
+                            Grid.Column="1"
+                            MinWidth="0"
+                            OnContent=""
+                            OffContent=""
+                            VerticalAlignment="Center"
+                            Toggled="AutoCheckToggle_Toggled" />
+                    </Grid>
+
+                    <!-- Frequency Preset + Custom Days Input -->
+                    <Grid x:Name="FrequencyRow" ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            Grid.Column="0"
+                            Text="Check frequency (days)"
+                            FontFamily="Segoe UI Variable"
+                            FontSize="13"
+                            VerticalAlignment="Center" />
+                        <ComboBox
+                            x:Name="FrequencyPresetCombo"
+                            Grid.Column="1"
+                            Width="136"
+                            SelectionChanged="FrequencyPresetCombo_SelectionChanged">
+                            <ComboBoxItem Tag="1" Content="Every day" />
+                            <ComboBoxItem Tag="3" Content="Every 3 days" />
+                            <ComboBoxItem Tag="7" Content="Every 7 days" />
+                            <ComboBoxItem Tag="14" Content="Every 14 days" />
+                            <ComboBoxItem Tag="30" Content="Every 30 days" />
+                            <ComboBoxItem Tag="custom" Content="Custom..." />
+                        </ComboBox>
+                        <NumberBox
+                            x:Name="CustomDaysBox"
+                            Grid.Column="2"
+                            Width="96"
+                            Minimum="1"
+                            Maximum="365"
+                            SmallChange="1"
+                            LargeChange="7"
+                            SpinButtonPlacementMode="Compact"
+                            ValueChanged="CustomDaysBox_ValueChanged" />
+                    </Grid>
+
+                    <!-- Notification Mode Selector -->
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            Grid.Column="0"
+                            Text="Windows notification"
+                            FontFamily="Segoe UI Variable"
+                            FontSize="13"
+                            VerticalAlignment="Center" />
+                        <ComboBox
+                            x:Name="NotificationModeCombo"
+                            Grid.Column="1"
+                            Width="242"
+                            SelectionChanged="NotificationModeCombo_SelectionChanged">
+                            <ComboBoxItem Tag="1" Content="Silent notification (Recommended)" />
+                            <ComboBoxItem Tag="2" Content="Notification with sound" />
+                            <ComboBoxItem Tag="0" Content="Off (Tray menu only)" />
+                        </ComboBox>
+                    </Grid>
+
+                    <!-- Last Checked Timestamp + Manual Re-check -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="LastCheckedText"
+                            Grid.Column="0"
+                            Text="Last checked: Never"
+                            FontFamily="Segoe UI Variable"
+                            FontSize="11.5"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            VerticalAlignment="Center" />
+                        <Button
+                            x:Name="SettingsCheckNowButton"
+                            Grid.Column="1"
+                            Content="Check Now"
+                            Click="CheckNowButton_Click" />
+                    </Grid>
+                </StackPanel>
+            </Expander>
+        </Grid>
+
+        <!-- Bottom Action Footer -->
+        <Grid
+            Grid.Row="2"
+            Padding="20,12,20,16"
+            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+            BorderThickness="0,1,0,0"
+            ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <HyperlinkButton
+                x:Name="ViewOnGitHubButton"
+                Grid.Column="0"
+                Content="View on GitHub"
+                Padding="6,4"
+                Click="ViewOnGitHubButton_Click" />
+
+            <Button
+                x:Name="SkipVersionButton"
+                Grid.Column="1"
+                Content="Skip This Version"
+                Visibility="Collapsed"
+                Click="SkipVersionButton_Click" />
+
+            <Button
+                x:Name="SecondaryButton"
+                Grid.Column="3"
+                Content="Close"
+                MinWidth="84"
+                Click="SecondaryButton_Click" />
+
+            <Button
+                x:Name="PrimaryActionButton"
+                Grid.Column="4"
+                Content="Check Now"
+                Style="{StaticResource AccentButtonStyle}"
+                MinWidth="136"
+                Click="PrimaryActionButton_Click" />
+        </Grid>
+    </Grid>
+</Window>

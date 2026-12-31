@@ -3,23 +3,29 @@ using Microsoft.UI.Xaml;
 using Windows.System.Power;
 using WinLook.Ipc;
 using WinLook.Logging;
+using WinLook.Models;
 using WinLook.Services;
+using WinLook.Views;
 
 namespace WinLook;
 
 public partial class App : Application
 {
+    private readonly bool _initialUiOnly;
     private DispatcherQueue? _dispatcher;
     private SettingsService? _settings;
     private ShellExplorerService? _shellExplorer;
     private KeyboardHookService? _keyboardHook;
     private EnergySaverMonitor? _energySaverMonitor;
     private PreviewCoordinator? _coordinator;
+    private UpdateNotificationService? _updateNotifications;
+    private UpdateWindow? _updateWindow;
     private HostIpcClient? _ipcClient;
     private bool _exiting;
 
-    public App()
+    public App(bool uiOnly = false)
     {
+        _initialUiOnly = uiOnly;
         InitializeComponent();
         UnhandledException += OnUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += (_, e) => CrashLogger.Log("Preview.AppDomain", e.ExceptionObject as Exception);
@@ -52,9 +58,16 @@ public partial class App : Application
         ResourceOptimizer.SetEnergySaverMode(initialEnergySaver);
 
         _settings = new SettingsService();
-        _shellExplorer = new ShellExplorerService();
-        _keyboardHook = new KeyboardHookService(_dispatcher);
-        _coordinator = new PreviewCoordinator(_dispatcher, _keyboardHook, _shellExplorer, _settings, initialEnergySaver);
+
+        if (!_initialUiOnly)
+        {
+            EnsurePreviewPipelineInitialized(initialEnergySaver);
+        }
+
+        _updateNotifications = new UpdateNotificationService();
+        _updateNotifications.Initialize();
+        _updateNotifications.ActionInvoked += (_, action) =>
+            _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.ToastActionInvoked, StringValue: action));
 
         _energySaverMonitor.EnergySaverChanged += (_, isActive) => ApplyEnergySaverState(isActive);
 
@@ -74,27 +87,90 @@ public partial class App : Application
         _ipcClient.ResumeRequested += (_, _) =>
             _dispatcher.TryEnqueue(() =>
             {
+                EnsurePreviewPipelineInitialized(_energySaverMonitor?.IsEnergySaverActive ?? false);
                 _coordinator?.ResumePreview();
                 _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.Resumed));
             });
 
         _ipcClient.AppearanceChanged += (_, _) =>
-            _dispatcher.TryEnqueue(() => _coordinator?.NotifySystemAppearanceChanged());
+            _dispatcher.TryEnqueue(() =>
+            {
+                _coordinator?.NotifySystemAppearanceChanged();
+                _updateWindow?.RefreshSystemAppearance();
+            });
 
         _ipcClient.EnergySaverChanged += (_, hostActive) =>
             _dispatcher.TryEnqueue(() => ApplyEnergySaverState(hostActive || (_energySaverMonitor?.IsEnergySaverActive ?? false)));
 
+        _ipcClient.ShowUpdateToastReceived += (_, toast) =>
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (toast.Payload.Release is not null)
+                {
+                    _updateNotifications?.ShowUpdateAvailable(toast.Payload.Release, toast.Mode);
+                }
+            });
+
+        _ipcClient.OpenUpdateWindowReceived += (_, payload) =>
+            _dispatcher.TryEnqueue(() => ShowOrUpdateUpdateWindow(payload, bringToFront: true));
+
+        _ipcClient.UpdateStateChangedReceived += (_, payload) =>
+            _dispatcher.TryEnqueue(() =>
+            {
+                _updateWindow?.ApplyPayload(payload, bringToFront: false);
+            });
+
         _ipcClient.ShutdownRequested += (_, _) =>
             _dispatcher.TryEnqueue(RequestExit);
-
-        _coordinator.AlwaysOnTopChanged += (_, alwaysOnTop) =>
-            _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.AlwaysOnTopChanged, alwaysOnTop));
 
         _ipcClient.Start();
 
         // Start in Windows 11 Efficiency Mode (EcoQoS) so idle worker draws minimal CPU/battery.
         ResourceOptimizer.SetEfficiencyMode(true);
         _ = Task.Delay(1500).ContinueWith(_ => ResourceOptimizer.TrimMemoryToIdleBaseline(), TaskScheduler.Default);
+    }
+
+    private void EnsurePreviewPipelineInitialized(bool initialEnergySaver)
+    {
+        if (_coordinator is not null || _dispatcher is null || _settings is null) return;
+
+        _shellExplorer = new ShellExplorerService();
+        _keyboardHook = new KeyboardHookService(_dispatcher);
+        _coordinator = new PreviewCoordinator(_dispatcher, _keyboardHook, _shellExplorer, _settings, initialEnergySaver);
+        _coordinator.AlwaysOnTopChanged += (_, alwaysOnTop) =>
+            _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.AlwaysOnTopChanged, alwaysOnTop));
+    }
+
+    private void ShowOrUpdateUpdateWindow(UpdateWindowPayload payload, bool bringToFront)
+    {
+        if (_exiting) return;
+
+        if (_updateWindow is null)
+        {
+            var win = new UpdateWindow(_energySaverMonitor?.IsEnergySaverActive ?? false);
+            win.CheckRequested += (_, _) =>
+                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestUpdateCheck));
+            win.StartDownloadRequested += (_, _) =>
+                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestStartDownload));
+            win.CancelDownloadRequested += (_, _) =>
+                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestCancelDownload));
+            win.SkipVersionRequested += (_, version) =>
+                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.RequestSkipVersion, StringValue: version));
+            win.SettingsChanged += (_, updSettings) =>
+                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.UpdateSettingsChanged, UpdateSettings: updSettings));
+            win.WindowDismissed += (_, _) =>
+            {
+                if (_updateWindow == win)
+                {
+                    _updateWindow = null;
+                }
+                _ = _ipcClient?.SendAsync(new WorkerToHostMessage(WorkerEventType.UpdateWindowClosed));
+                ResourceOptimizer.TrimMemoryToIdleBaseline();
+            };
+            _updateWindow = win;
+        }
+
+        _updateWindow.ApplyPayload(payload, bringToFront);
     }
 
     private void OnWinRtEnergySaverStatusChanged(object? sender, object e)
@@ -113,6 +189,7 @@ public partial class App : Application
     {
         ResourceOptimizer.SetEnergySaverMode(isActive);
         _coordinator?.SetEnergySaverActive(isActive);
+        _updateWindow?.SetEnergySaverActive(isActive);
     }
 
     private void RequestExit()
@@ -129,6 +206,9 @@ public partial class App : Application
             // Ignore on exit.
         }
 
+        try { _updateWindow?.Close(); } catch { }
+        _updateWindow = null;
+        _updateNotifications?.Dispose();
         _energySaverMonitor?.Dispose();
         _ipcClient?.Dispose();
         _coordinator?.Dispose();

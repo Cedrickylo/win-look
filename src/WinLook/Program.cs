@@ -16,13 +16,15 @@ internal static class Program
             return;
         }
 
+        bool uiOnly = args.Any(a => string.Equals(a, "--ui-only", StringComparison.OrdinalIgnoreCase));
+
         WinRT.ComWrappersSupport.InitializeComWrappers();
 
         Application.Start(p =>
         {
             var context = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
             SynchronizationContext.SetSynchronizationContext(context);
-            _ = new App();
+            _ = new App(uiOnly);
         });
     }
 }
