@@ -9,7 +9,17 @@ definitions:
           - git clone --bare git@ssh.bitbucket.org:cedrickylo/win-look.git
           - cd win-look.git
           - git push --force git@github.com:Cedrickylo/win-look.git refs/heads/main:refs/heads/main
-          - git push --tags git@github.com:Cedrickylo/win-look.git
+          - |
+            if [ -n "$BITBUCKET_TAG" ]; then
+              git push --force git@github.com:Cedrickylo/win-look.git "refs/tags/$BITBUCKET_TAG:refs/tags/$BITBUCKET_TAG"
+            else
+              REMOTE_TAGS="$(git ls-remote --tags --refs git@github.com:Cedrickylo/win-look.git | awk '{print $2}')"
+              for tag in $(git for-each-ref --format='%(refname)' refs/tags); do
+                if ! printf '%s\n' "$REMOTE_TAGS" | grep -Fxq "$tag"; then
+                  git push git@github.com:Cedrickylo/win-look.git "$tag:$tag"
+                fi
+              done
+            fi
 
 pipelines:
   branches:
