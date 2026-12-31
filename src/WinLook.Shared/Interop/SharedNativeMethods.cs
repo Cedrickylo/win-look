@@ -15,8 +15,57 @@ public static unsafe partial class SharedNativeMethods
         Continuous = 0x80000000,
     }
 
+    public const uint POWER_REQUEST_CONTEXT_VERSION = 0;
+    public const uint POWER_REQUEST_CONTEXT_SIMPLE_STRING = 0x00000001;
+
+    public enum PowerRequestType : uint
+    {
+        DisplayRequired = 0,
+        SystemRequired = 1,
+        AwayModeRequired = 2,
+        ExecutionRequired = 3,
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct REASON_CONTEXT_DETAILED
+    {
+        public nint LocalizedReasonModule;
+        public uint LocalizedReasonId;
+        public uint ReasonStringCount;
+        public nint ReasonStrings;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    public struct REASON_CONTEXT_REASON
+    {
+        [FieldOffset(0)]
+        public REASON_CONTEXT_DETAILED Detailed;
+
+        [FieldOffset(0)]
+        public nint SimpleReasonString;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct REASON_CONTEXT
+    {
+        public uint Version;
+        public uint Flags;
+        public REASON_CONTEXT_REASON Reason;
+    }
+
     [LibraryImport("kernel32.dll", SetLastError = true)]
     public static partial ExecutionState SetThreadExecutionState(ExecutionState esFlags);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial nint PowerCreateRequest(in REASON_CONTEXT context);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool PowerSetRequest(nint powerRequest, PowerRequestType requestType);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool PowerClearRequest(nint powerRequest, PowerRequestType requestType);
 
     // ---- Process EcoQoS (Efficiency Mode), Priority & Working Set Trim ----
     public const int ProcessPowerThrottling = 4;

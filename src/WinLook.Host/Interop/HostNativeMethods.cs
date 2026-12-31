@@ -12,8 +12,17 @@ internal static unsafe partial class HostNativeMethods
     public const uint WM_THEMECHANGED = 0x031A;
     public const uint WM_DWMCOLORIZATIONCOLORCHANGED = 0x0320;
     public const uint WM_RBUTTONUP = 0x0205;
+    public const uint WM_POWERBROADCAST = 0x0218;
+    public const uint WM_WTSSESSION_CHANGE = 0x02B1;
     public const uint WM_CONTEXTMENU = 0x007B;
     public const uint WM_APP = 0x8000;
+
+    public const nuint PBT_APMRESUMESUSPEND = 0x0007;
+    public const nuint PBT_APMPOWERSTATUSCHANGE = 0x000A;
+    public const nuint PBT_APMRESUMEAUTOMATIC = 0x0012;
+
+    public const nuint WTS_SESSION_UNLOCK = 0x8;
+    public const uint NOTIFY_FOR_THIS_SESSION = 0;
 
     public const uint WS_OVERLAPPED = 0x00000000;
 
@@ -278,4 +287,12 @@ internal static unsafe partial class HostNativeMethods
 
     [LibraryImport("gdi32.dll")]
     public static partial nint CreateBitmap(int nWidth, int nHeight, uint nPlanes, uint nBitCount, nint lpBits);
+
+    [LibraryImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool WTSRegisterSessionNotification(nint hWnd, uint dwFlags);
+
+    [LibraryImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool WTSUnRegisterSessionNotification(nint hWnd);
 }

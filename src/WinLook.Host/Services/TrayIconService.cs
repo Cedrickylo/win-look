@@ -65,6 +65,7 @@ public sealed unsafe class TrayIconService : IDisposable
     private nint _hwnd;
     private nint _hIcon;
     private bool _iconAdded;
+    private bool _sessionNotificationRegistered;
     private bool _disposed;
     private (int X, int Y)? _lastTrayMenuPoint;
 
@@ -93,6 +94,7 @@ public sealed unsafe class TrayIconService : IDisposable
         _onExitRequested = onExitRequested;
 
         _keepAwake.StateChanged += OnKeepAwakeStateChanged;
+        _keepAwake.TooltipRefreshRequested += OnKeepAwakeTooltipRefreshRequested;
         _supervisor.StatusChanged += OnWorkerStatusChanged;
         _updates.StateChanged += OnUpdateStateChanged;
         _updates.SetTrayAnchorProvider(GetTrayAnchorPoint);
@@ -167,6 +169,13 @@ public sealed unsafe class TrayIconService : IDisposable
             0,
             hInstance,
             0);
+
+        if (_hwnd != 0)
+        {
+            _sessionNotificationRegistered = HostNativeMethods.WTSRegisterSessionNotification(
+                _hwnd,
+                HostNativeMethods.NOTIFY_FOR_THIS_SESSION);
+        }
     }
 
     private void OnKeepAwakeStateChanged(object? sender, KeepAwakeState state)
@@ -174,6 +183,14 @@ public sealed unsafe class TrayIconService : IDisposable
         if (!_disposed)
         {
             AddOrUpdateTrayIcon();
+        }
+    }
+
+    private void OnKeepAwakeTooltipRefreshRequested(object? sender, EventArgs e)
+    {
+        if (!_disposed)
+        {
+            UpdateTrayTooltipOnly();
         }
     }
 
@@ -204,23 +221,7 @@ public sealed unsafe class TrayIconService : IDisposable
         nint oldIcon = _hIcon;
         _hIcon = newIcon;
 
-        string previewStatus = _supervisor.Status switch
-        {
-            WorkerStatus.CrashedPaused => "Quick Preview: Paused (Crashed)",
-            WorkerStatus.Suspended => "Quick Preview: Off (Suspended)",
-            WorkerStatus.Stopped => "Quick Preview: Off",
-            _ => _supervisor.IsQuickPreviewEnabled ? "Quick Preview: On" : "Quick Preview: Off",
-        };
-
-        string updateSuffix = _updates?.PendingUpdate is { } pending
-            ? $"\nUpdate Available: v{pending.LatestVersion}"
-            : string.Empty;
-
-        string tooltip = $"WinLook\n{state.ToTooltipSuffix()}\n{previewStatus}{updateSuffix}";
-        if (tooltip.Length >= 127)
-        {
-            tooltip = tooltip[..127];
-        }
+        string tooltip = BuildTrayTooltip(state);
 
         var nid = new HostNativeMethods.NOTIFYICONDATAW
         {
@@ -253,6 +254,40 @@ public sealed unsafe class TrayIconService : IDisposable
         }
     }
 
+    private void UpdateTrayTooltipOnly()
+    {
+        if (_hwnd == 0 || !_iconAdded || _keepAwake is null || _supervisor is null) return;
+
+        var nid = new HostNativeMethods.NOTIFYICONDATAW
+        {
+            cbSize = (uint)Marshal.SizeOf<HostNativeMethods.NOTIFYICONDATAW>(),
+            hWnd = _hwnd,
+            uID = TrayIconId,
+            uFlags = HostNativeMethods.NIF_TIP | HostNativeMethods.NIF_SHOWTIP,
+            szTip = BuildTrayTooltip(_keepAwake.CurrentState),
+        };
+
+        HostNativeMethods.Shell_NotifyIconW(HostNativeMethods.NIM_MODIFY, ref nid);
+    }
+
+    private string BuildTrayTooltip(KeepAwakeState state)
+    {
+        string previewStatus = _supervisor?.Status switch
+        {
+            WorkerStatus.CrashedPaused => "Quick Preview: Paused (Crashed)",
+            WorkerStatus.Suspended => "Quick Preview: Off (Suspended)",
+            WorkerStatus.Stopped => "Quick Preview: Off",
+            _ => _supervisor?.IsQuickPreviewEnabled == true ? "Quick Preview: On" : "Quick Preview: Off",
+        };
+
+        string updateSuffix = _updates?.PendingUpdate is { } pending
+            ? $"\nUpdate Available: v{pending.LatestVersion}"
+            : string.Empty;
+
+        string tooltip = $"WinLook\n{state.ToTooltipSuffix()}\n{previewStatus}{updateSuffix}";
+        return tooltip.Length >= 127 ? tooltip[..127] : tooltip;
+    }
+
     private nint WndProc(nint hWnd, uint msg, nint wParam, nint lParam)
     {
         if (msg == DispatchQueueMessage)
@@ -283,6 +318,23 @@ public sealed unsafe class TrayIconService : IDisposable
             SyncSystemMenuTheme();
             AddOrUpdateTrayIcon();
             _supervisor?.NotifyAppearanceChanged();
+        }
+        else if (msg == HostNativeMethods.WM_POWERBROADCAST)
+        {
+            nuint powerEvent = unchecked((nuint)wParam);
+            if (powerEvent is HostNativeMethods.PBT_APMRESUMEAUTOMATIC
+                or HostNativeMethods.PBT_APMRESUMESUSPEND
+                or HostNativeMethods.PBT_APMPOWERSTATUSCHANGE)
+            {
+                _keepAwake?.ReassertActiveState();
+            }
+        }
+        else if (msg == HostNativeMethods.WM_WTSSESSION_CHANGE)
+        {
+            if (unchecked((nuint)wParam) == HostNativeMethods.WTS_SESSION_UNLOCK)
+            {
+                _keepAwake?.ReassertActiveState();
+            }
         }
         else if (msg == HostNativeMethods.WM_QUERYENDSESSION)
         {
@@ -731,9 +783,19 @@ public sealed unsafe class TrayIconService : IDisposable
         if (_disposed) return;
         _disposed = true;
 
-        if (_keepAwake is not null) _keepAwake.StateChanged -= OnKeepAwakeStateChanged;
+        if (_keepAwake is not null)
+        {
+            _keepAwake.StateChanged -= OnKeepAwakeStateChanged;
+            _keepAwake.TooltipRefreshRequested -= OnKeepAwakeTooltipRefreshRequested;
+        }
         if (_supervisor is not null) _supervisor.StatusChanged -= OnWorkerStatusChanged;
         if (_updates is not null) _updates.StateChanged -= OnUpdateStateChanged;
+
+        if (_sessionNotificationRegistered && _hwnd != 0)
+        {
+            HostNativeMethods.WTSUnRegisterSessionNotification(_hwnd);
+            _sessionNotificationRegistered = false;
+        }
 
         if (_iconAdded && _hwnd != 0)
         {
